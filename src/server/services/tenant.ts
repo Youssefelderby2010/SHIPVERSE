@@ -1018,8 +1018,8 @@ export async function updateTenantUser(
   assertPermission(auth, 'users.write');
   const scopedBranchId = getScopedBranchId(auth);
 
-  const existing = await db.first<{ id: string; branch_id: string | null }>(
-    `SELECT id, branch_id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+  const existing = await db.first<{ id: string; branch_id: string | null; updated_at: string }>(
+    `SELECT id, branch_id, updated_at FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
     [targetUserId, auth.tenantId],
   );
   if (!existing || (scopedBranchId !== null && existing.branch_id !== scopedBranchId)) {
@@ -1068,29 +1068,7 @@ export async function updateTenantUser(
     );
   }
 
-  if (effectiveBranchId) {
-    await assertBranchBelongsToTenant(db, auth.tenantId, effectiveBranchId);
-  }
-
-  const now = new Date().toISOString();
-  const statements: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
-    {
-      sql: `UPDATE users
-            SET full_name = ?, phone = ?, branch_id = ?,
-                status = COALESCE(?, status), updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
-      params: [
-        input.fullName,
-        input.phone ?? null,
-        effectiveBranchId,
-        input.status ?? null,
-        now,
-        targetUserId,
-        auth.tenantId,
-      ],
-    },
-  ];
-
+  let roleIdToAssign: string | null = null;
   if (input.roleCode) {
     if (targetUserId === auth.userId && input.roleCode !== 'company_admin') {
       throw new AppError(400, 'SELF_DEMOTION_FORBIDDEN', 'You cannot remove your own admin role.');
@@ -1102,40 +1080,172 @@ export async function updateTenantUser(
     if (!role) {
       throw new AppError(400, 'INVALID_ROLE', 'Invalid company role.');
     }
+    roleIdToAssign = role.id;
+  }
+
+  if (effectiveBranchId) {
+    await assertBranchBelongsToTenant(db, auth.tenantId, effectiveBranchId);
+  }
+
+  // Ensure monotonic timestamp so follow-up statements gated on `updated_at = now`
+  // execute strictly when this UPDATE actually modified the row (even within the same ms).
+  const prevUpdatedMs = Date.parse(existing.updated_at || '');
+  const nowMs =
+    Number.isFinite(prevUpdatedMs) && prevUpdatedMs >= Date.now() ? prevUpdatedMs + 1 : Date.now();
+  const now = new Date(nowMs).toISOString();
+
+  const whereParts = [`id = ?`, `tenant_id = ?`, `deleted_at IS NULL`];
+  const whereParams: Array<string | null> = [targetUserId, auth.tenantId];
+  if (scopedBranchId !== null) {
+    whereParts.push(`branch_id = ?`);
+    whereParams.push(scopedBranchId);
+  }
+  if (effectiveBranchId !== null) {
+    whereParts.push(
+      `EXISTS (SELECT 1 FROM branches WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived')`,
+    );
+    whereParams.push(effectiveBranchId, auth.tenantId);
+  }
+
+  const updatedRowGuard = `EXISTS (SELECT 1 FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND updated_at = ?)`;
+  const updatedRowGuardParams = [targetUserId, auth.tenantId, now];
+
+  const statements: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
+    {
+      sql: `UPDATE users
+            SET full_name = ?, phone = ?, branch_id = ?,
+                status = COALESCE(?, status), updated_at = ?
+            WHERE ${whereParts.join(' AND ')}`,
+      params: [
+        input.fullName,
+        input.phone ?? null,
+        effectiveBranchId,
+        input.status ?? null,
+        now,
+        ...whereParams,
+      ],
+    },
+  ];
+
+  if (roleIdToAssign) {
     statements.push({
-      sql: `DELETE FROM user_roles WHERE tenant_id = ? AND user_id = ?`,
-      params: [auth.tenantId, targetUserId],
+      sql: `DELETE FROM user_roles WHERE tenant_id = ? AND user_id = ? AND ${updatedRowGuard}`,
+      params: [auth.tenantId, targetUserId, ...updatedRowGuardParams],
     });
     statements.push({
       sql: `INSERT INTO user_roles (id, tenant_id, user_id, role_id, assigned_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)`,
-      params: [generateId('url'), auth.tenantId, targetUserId, role.id, auth.userId, now],
+            SELECT ?, ?, ?, ?, ?, ?
+            WHERE ${updatedRowGuard}`,
+      params: [
+        generateId('url'),
+        auth.tenantId,
+        targetUserId,
+        roleIdToAssign,
+        auth.userId,
+        now,
+        ...updatedRowGuardParams,
+      ],
     });
   }
 
   if (input.status === 'suspended') {
     statements.push({
-      sql: `UPDATE sessions SET revoked_at = ? WHERE tenant_id = ? AND subject_type = 'tenant' AND subject_id = ? AND revoked_at IS NULL`,
-      params: [now, auth.tenantId, targetUserId],
+      sql: `UPDATE sessions
+            SET revoked_at = ?
+            WHERE tenant_id = ? AND subject_type = 'tenant' AND subject_id = ? AND revoked_at IS NULL
+              AND ${updatedRowGuard}`,
+      params: [now, auth.tenantId, targetUserId, ...updatedRowGuardParams],
     });
   }
 
   statements.push(
-    buildAuditStatement({
+    buildConditionalAuditStatement(
+      {
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'user.updated',
+        resourceType: 'user',
+        resourceId: targetUserId,
+        outcome: 'success',
+        metadata: {
+          branchId: effectiveBranchId,
+          roleCode: input.roleCode ?? null,
+          status: input.status ?? null,
+        },
+        ipAddress: meta.ipAddress,
+      },
+      updatedRowGuard,
+      updatedRowGuardParams,
+    ),
+  );
+
+  const [updateResult] = await db.batch(statements);
+  if ((updateResult?.changes ?? 0) === 1) {
+    return;
+  }
+
+  const currentUser = await db.first<{ id: string; branch_id: string | null }>(
+    `SELECT id, branch_id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [targetUserId, auth.tenantId],
+  );
+  if (!currentUser || (scopedBranchId !== null && currentUser.branch_id !== scopedBranchId)) {
+    await writeAuditLog(db, {
       tenantId: auth.tenantId,
       actorType: 'tenant',
       actorId: auth.userId,
       actorEmail: auth.email,
-      action: 'user.updated',
+      action: 'user.update',
       resourceType: 'user',
       resourceId: targetUserId,
-      outcome: 'success',
-      metadata: { roleCode: input.roleCode ?? null, status: input.status ?? null },
+      outcome: 'denied',
+      metadata: { reason: !currentUser ? 'not_in_tenant' : 'branch_scope_violation' },
       ipAddress: meta.ipAddress,
-    }),
-  );
+    });
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found in your company.');
+  }
 
-  await db.batch(statements);
+  if (effectiveBranchId !== null) {
+    const activeBranch = await db.first<{ id: string }>(
+      `SELECT id FROM branches
+       WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+      [effectiveBranchId, auth.tenantId],
+    );
+    if (!activeBranch) {
+      await writeAuditLog(db, {
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'user.update',
+        resourceType: 'user',
+        resourceId: targetUserId,
+        outcome: 'denied',
+        metadata: { reason: 'target_branch_unavailable', branchId: effectiveBranchId },
+        ipAddress: meta.ipAddress,
+      });
+      throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+    }
+  }
+
+  await writeAuditLog(db, {
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: 'user.update',
+    resourceType: 'user',
+    resourceId: targetUserId,
+    outcome: 'denied',
+    metadata: { reason: 'update_conflict' },
+    ipAddress: meta.ipAddress,
+  });
+  throw new AppError(
+    409,
+    'USER_UPDATE_CONFLICT',
+    'User could not be updated due to a concurrent update. Please try again.',
+  );
 }
 
 export async function archiveTenantUser(
@@ -1413,12 +1523,29 @@ export async function updateCourier(
   await assertBranchBelongsToTenant(db, auth.tenantId, input.branchId);
 
   const now = new Date().toISOString();
-  await db.batch([
+  const whereParts = [
+    `id = ?`,
+    `tenant_id = ?`,
+    `deleted_at IS NULL`,
+    `EXISTS (SELECT 1 FROM branches WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived')`,
+  ];
+  const whereParams: Array<string | null> = [
+    courierId,
+    auth.tenantId,
+    input.branchId,
+    auth.tenantId,
+  ];
+  if (scopedBranchId !== null) {
+    whereParts.push(`branch_id = ?`);
+    whereParams.push(scopedBranchId);
+  }
+
+  const [updateResult] = await db.batch([
     {
       sql: `UPDATE couriers
             SET branch_id = ?, full_name = ?, phone = ?, national_id = ?,
                 vehicle_type = ?, vehicle_plate = ?, status = COALESCE(?, status), updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+            WHERE ${whereParts.join(' AND ')}`,
       params: [
         input.branchId,
         input.fullName,
@@ -1428,23 +1555,88 @@ export async function updateCourier(
         input.vehiclePlate ?? null,
         input.status ?? null,
         now,
-        courierId,
-        auth.tenantId,
+        ...whereParams,
       ],
     },
-    buildAuditStatement({
+    buildConditionalAuditStatement(
+      {
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'courier.updated',
+        resourceType: 'courier',
+        resourceId: courierId,
+        outcome: 'success',
+        metadata: { branchId: input.branchId, status: input.status ?? null },
+        ipAddress: meta.ipAddress,
+      },
+      `changes() > 0`,
+    ),
+  ]);
+
+  if ((updateResult?.changes ?? 0) === 1) {
+    return;
+  }
+
+  const currentCourier = await db.first<{ id: string; branch_id: string }>(
+    `SELECT id, branch_id FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [courierId, auth.tenantId],
+  );
+  if (!currentCourier || (scopedBranchId !== null && currentCourier.branch_id !== scopedBranchId)) {
+    await writeAuditLog(db, {
       tenantId: auth.tenantId,
       actorType: 'tenant',
       actorId: auth.userId,
       actorEmail: auth.email,
-      action: 'courier.updated',
+      action: 'courier.update',
       resourceType: 'courier',
       resourceId: courierId,
-      outcome: 'success',
-      metadata: { branchId: input.branchId, status: input.status ?? null },
+      outcome: 'denied',
+      metadata: { reason: !currentCourier ? 'not_in_tenant' : 'courier_outside_branch' },
       ipAddress: meta.ipAddress,
-    }),
-  ]);
+    });
+    throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your company.');
+  }
+
+  const activeBranch = await db.first<{ id: string }>(
+    `SELECT id FROM branches
+     WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+    [input.branchId, auth.tenantId],
+  );
+  if (!activeBranch) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'courier.update',
+      resourceType: 'courier',
+      resourceId: courierId,
+      outcome: 'denied',
+      metadata: { reason: 'target_branch_unavailable', branchId: input.branchId },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+  }
+
+  await writeAuditLog(db, {
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: 'courier.update',
+    resourceType: 'courier',
+    resourceId: courierId,
+    outcome: 'denied',
+    metadata: { reason: 'update_conflict' },
+    ipAddress: meta.ipAddress,
+  });
+  throw new AppError(
+    409,
+    'COURIER_UPDATE_CONFLICT',
+    'Courier could not be updated due to a concurrent update. Please try again.',
+  );
 }
 
 export async function archiveCourier(

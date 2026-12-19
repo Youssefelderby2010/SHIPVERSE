@@ -1,20 +1,58 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Request as ExpressReq, type Response as ExpressRes } from 'express';
+import { fileURLToPath } from 'node:url';
+import express, {
+  type Express,
+  type Request as ExpressReq,
+  type Response as ExpressRes,
+} from 'express';
 import { createServer as createViteServer } from 'vite';
 import { handleApiRequest } from './src/server/app.ts';
 import { applyMigrationsToSqlite, createSqliteAdapter } from './src/server/db/sqlite.ts';
+import type { DatabaseAdapter } from './src/server/db/types.ts';
+import type { ServerEnv } from './src/server/services/auth.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+/**
+ * Safe trust-proxy resolver:
+ * Defaults to `false` so client-supplied `X-Forwarded-For` headers can never spoof `req.ip`
+ * when Express is reached directly. Operators running behind a known reverse proxy must opt in
+ * explicitly via `SHIPVERSE_TRUST_PROXY` (e.g. a hop count like `1`, or explicit IP/CIDR/subnet
+ * names like `loopback`). Blanket `true` is deliberately rejected.
+ */
+export function resolveTrustProxy(raw?: string): boolean | number | string | string[] {
+  const value = raw?.trim();
+  if (!value || value === 'false' || value === '0' || value === 'off' || value === 'no') {
+    return false;
+  }
+  if (value.toLowerCase() === 'true') {
+    return false;
+  }
+  if (/^\d+$/.test(value)) {
+    const hops = Number(value);
+    return hops > 0 ? hops : false;
+  }
+  const entries = value
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (entries.length === 0) return false;
+  return entries.length === 1 ? entries[0] : entries;
+}
+
 async function toWebRequest(req: ExpressReq): Promise<Request> {
-  const protoHeader = req.headers['x-forwarded-proto'];
+  const trustProxyEnabled = Boolean(req.app.get('trust proxy'));
+  const protoHeader = trustProxyEnabled ? req.headers['x-forwarded-proto'] : undefined;
   const proto = Array.isArray(protoHeader)
     ? protoHeader[0]
     : (protoHeader?.split(',')[0]?.trim() ?? req.protocol ?? 'http');
-  const hostHeader = req.headers['x-forwarded-host'] ?? req.headers.host ?? `localhost:${PORT}`;
+  const hostHeader =
+    (trustProxyEnabled ? req.headers['x-forwarded-host'] : undefined) ??
+    req.headers.host ??
+    `localhost:${PORT}`;
   const host = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader.split(',')[0].trim();
   const url = `${proto}://${host}${req.originalUrl}`;
 
@@ -64,29 +102,44 @@ async function sendWebResponse(res: ExpressRes, webRes: Response): Promise<void>
   res.send(buffer);
 }
 
+export function createApiExpressApp(
+  db: DatabaseAdapter,
+  options: {
+    env?: ServerEnv;
+    trustProxy?: string;
+  } = {},
+): Express {
+  const app = express();
+  app.set('trust proxy', resolveTrustProxy(options.trustProxy));
+  app.disable('x-powered-by');
+
+  // Shared SHIPVERSE API router
+  app.all('/api/*', async (req, res) => {
+    const webReq = await toWebRequest(req);
+    const trustedIp = req.ip || req.socket.remoteAddress || null;
+    const webRes = await handleApiRequest(
+      webReq,
+      db,
+      options.env ?? {
+        SHIPVERSE_OWNER_PASSCODE: process.env.SHIPVERSE_OWNER_PASSCODE,
+        SHIPVERSE_ENV: process.env.SHIPVERSE_ENV ?? 'development',
+      },
+      { trustedClientIp: trustedIp },
+    );
+    await sendWebResponse(res, webRes);
+  });
+
+  return app;
+}
+
 async function start(): Promise<void> {
   // Local dev/preview SQLite database ONLY — never Cloudflare D1 production.
   const sqlitePath = process.env.SHIPVERSE_SQLITE_PATH?.trim() || '.data/shipverse.local.sqlite';
   const db = createSqliteAdapter(sqlitePath);
   applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
 
-  const app = express();
-  app.set('trust proxy', 1);
-  app.disable('x-powered-by');
-
-  // Shared SHIPVERSE API router
-  app.all('/api/*', async (req, res) => {
-    const webReq = await toWebRequest(req);
-    const webRes = await handleApiRequest(
-      webReq,
-      db,
-      {
-        SHIPVERSE_OWNER_PASSCODE: process.env.SHIPVERSE_OWNER_PASSCODE,
-        SHIPVERSE_ENV: process.env.SHIPVERSE_ENV ?? 'development',
-      },
-      { trustedClientIp: req.ip ?? req.socket.remoteAddress ?? null },
-    );
-    await sendWebResponse(res, webRes);
+  const app = createApiExpressApp(db, {
+    trustProxy: process.env.SHIPVERSE_TRUST_PROXY,
   });
 
   if (!isProduction) {
@@ -113,10 +166,15 @@ async function start(): Promise<void> {
   });
 }
 
-start().catch((error) => {
-  console.error(
-    'Failed to start SHIPVERSE server:',
-    error instanceof Error ? error.message : error,
-  );
-  process.exit(1);
-});
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  start().catch((error) => {
+    console.error(
+      'Failed to start SHIPVERSE server:',
+      error instanceof Error ? error.message : error,
+    );
+    process.exit(1);
+  });
+}

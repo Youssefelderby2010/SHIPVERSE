@@ -1,5 +1,7 @@
+import http from 'node:http';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createApiExpressApp, resolveTrustProxy } from '../server.ts';
 import { handleApiRequest } from '../src/server/app.ts';
 import { applyMigrationsToSqlite, createSqliteAdapter } from '../src/server/db/sqlite.ts';
 import { hashPassword, hashToken, verifyPassword } from '../src/server/security/crypto.ts';
@@ -1116,6 +1118,169 @@ describe('Authentication, scrypt & Owner Bootstrap Security', () => {
         expect(row.ip_address ?? '').not.toMatch(/^172\.16\.1\./);
       }
     } finally {
+      db.close?.();
+    }
+  });
+
+  it('uses a single atomic INSERT for email+IP reservation with zero partial rows when either limit is full (A.8)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'StrongPasscode#2026', SHIPVERSE_ENV: 'test' };
+      const testIp = '203.0.113.88';
+      const lockedEmail = 'locked@shipverse.test';
+      const freshIp = '203.0.113.89';
+
+      // Track every INSERT INTO auth_attempts statement issued during a single login attempt
+      const authInserts: string[] = [];
+      const originalRun = db.run.bind(db);
+      const originalBatch = db.batch.bind(db);
+      db.run = async (sql, params) => {
+        if (/INSERT\s+INTO\s+auth_attempts/i.test(sql)) authInserts.push(sql);
+        return originalRun(sql, params);
+      };
+      db.batch = async (stmts) => {
+        for (const s of stmts) {
+          if (/INSERT\s+INTO\s+auth_attempts/i.test(s.sql)) authInserts.push(s.sql);
+        }
+        return originalBatch(stmts);
+      };
+
+      // Single failed login with email+IP must issue EXACTLY ONE INSERT statement
+      const oneFail = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': testIp },
+          body: JSON.stringify({ email: lockedEmail, password: 'wrong-password-1' }),
+        }),
+        db,
+        env,
+      );
+      expect(oneFail.status).toBe(401);
+      expect(authInserts.length).toBe(1);
+
+      // Exhaust email bucket (4 more failures -> total 5)
+      for (let i = 0; i < 4; i++) {
+        const res = await handleApiRequest(
+          req('/api/auth/platform/login', {
+            method: 'POST',
+            headers: { 'cf-connecting-ip': testIp },
+            body: JSON.stringify({ email: lockedEmail, password: 'wrong-password-1' }),
+          }),
+          db,
+          env,
+        );
+        expect(res.status).toBe(401);
+      }
+
+      // Now lockedEmail is capped (5), freshIp has 0 failures.
+      // Rejected attempt MUST NOT leave any partial/orphan row in freshIp bucket!
+      const blockedByEmail = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': freshIp },
+          body: JSON.stringify({ email: lockedEmail, password: 'wrong-password-1' }),
+        }),
+        db,
+        env,
+      );
+      expect(blockedByEmail.status).toBe(429);
+      const freshIpCount = await db.first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM auth_attempts WHERE identifier_hash = ? AND attempt_type = 'platform_login'`,
+        [hashToken(`platform_login:ip:${freshIp}`)],
+      );
+      expect(Number(freshIpCount?.count ?? 0)).toBe(0);
+
+      // Exhaust testIp bucket with 5 more distinct emails (total 10 on testIp)
+      for (let i = 0; i < 5; i++) {
+        const res = await handleApiRequest(
+          req('/api/auth/platform/login', {
+            method: 'POST',
+            headers: { 'cf-connecting-ip': testIp },
+            body: JSON.stringify({ email: `fill-${i}@shipverse.test`, password: 'wrong-password' }),
+          }),
+          db,
+          env,
+        );
+        expect(res.status).toBe(401);
+      }
+
+      // Now testIp is capped (10), brandNewEmail has 0 failures.
+      // Rejected attempt MUST NOT leave any partial/orphan row in brandNewEmail bucket!
+      const brandNewEmail = 'untouched@shipverse.test';
+      const blockedByIp = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': testIp },
+          body: JSON.stringify({ email: brandNewEmail, password: 'wrong-password' }),
+        }),
+        db,
+        env,
+      );
+      expect(blockedByIp.status).toBe(429);
+      const untouchedEmailCount = await db.first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM auth_attempts WHERE identifier_hash = ? AND attempt_type = 'platform_login'`,
+        [hashToken(`platform_login:${brandNewEmail}`)],
+      );
+      expect(Number(untouchedEmailCount?.count ?? 0)).toBe(0);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('ignores spoofed X-Forwarded-For and cf-connecting-ip headers on the real Express HTTP path (A.8 trust proxy)', async () => {
+    expect(resolveTrustProxy(undefined)).toBe(false);
+    expect(resolveTrustProxy('false')).toBe(false);
+    expect(resolveTrustProxy('true')).toBe(false);
+    expect(resolveTrustProxy('0')).toBe(false);
+    expect(resolveTrustProxy('1')).toBe(1);
+    expect(resolveTrustProxy('loopback')).toBe('loopback');
+    expect(resolveTrustProxy('127.0.0.1, 10.0.0.0/8')).toEqual(['127.0.0.1', '10.0.0.0/8']);
+
+    const db = createSqliteAdapter(':memory:');
+    applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+    const env = { SHIPVERSE_OWNER_PASSCODE: 'StrongPasscode#2026', SHIPVERSE_ENV: 'test' };
+    const app = createApiExpressApp(db, { env }); // default trustProxy = undefined -> false
+    const server = http.createServer(app);
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected TCP address');
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+
+      // 15 real HTTP requests with spoofed X-Forwarded-For AND spoofed cf-connecting-ip
+      const responses = await Promise.all(
+        Array.from({ length: 15 }, (_, i) =>
+          fetch(`${baseUrl}/api/auth/platform/login`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'shipverse',
+              'X-Forwarded-For': `10.99.0.${i + 1}`,
+              'CF-Connecting-IP': `198.51.100.${i + 1}`,
+            },
+            body: JSON.stringify({
+              email: `express-spray-${i}@shipverse.test`,
+              password: 'WrongPassword!2026',
+            }),
+          }),
+        ),
+      );
+      const statuses = responses.map((r) => r.status);
+      expect(statuses.filter((s) => s === 401).length).toBe(LOGIN_IP_RATE_LIMIT_MAX_FAILURES);
+      expect(statuses.filter((s) => s === 429).length).toBe(15 - LOGIN_IP_RATE_LIMIT_MAX_FAILURES);
+
+      // Verify recorded IPs are strictly the real socket IP, never spoofed headers
+      const ipRows = await db.all<{ ip_address: string | null }>(
+        `SELECT DISTINCT ip_address FROM auth_attempts WHERE attempt_type = 'platform_login'`,
+      );
+      expect(ipRows.length).toBe(1);
+      expect(ipRows[0]?.ip_address).toMatch(/^(127\.0\.0\.1|::ffff:127\.0\.0\.1)$/);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
       db.close?.();
     }
   });

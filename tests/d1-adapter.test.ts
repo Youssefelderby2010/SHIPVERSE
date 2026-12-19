@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { handleApiRequest } from '../src/server/app.ts';
 import {
   createD1Adapter,
   type D1DatabaseLike,
@@ -47,23 +48,30 @@ function createMockD1BackedBySqlite(): {
     },
   });
 
+  let batchQueue: Promise<unknown> = Promise.resolve();
+
   const d1: D1DatabaseLike = {
     prepare(query: string) {
       return makeStmt(query);
     },
     async batch(statements) {
-      sqlite.raw.exec('BEGIN IMMEDIATE;');
-      try {
-        const results = [];
-        for (const stmt of statements) {
-          results.push(await stmt.run());
+      const runBatch = async () => {
+        sqlite.raw.exec('BEGIN IMMEDIATE;');
+        try {
+          const results = [];
+          for (const stmt of statements) {
+            results.push(await stmt.run());
+          }
+          sqlite.raw.exec('COMMIT;');
+          return results;
+        } catch (err) {
+          sqlite.raw.exec('ROLLBACK;');
+          throw err;
         }
-        sqlite.raw.exec('COMMIT;');
-        return results;
-      } catch (err) {
-        sqlite.raw.exec('ROLLBACK;');
-        throw err;
-      }
+      };
+      const pending = batchQueue.then(runBatch, runBatch);
+      batchQueue = pending.catch(() => {});
+      return pending;
     },
   };
 
@@ -133,6 +141,127 @@ describe('Cloudflare D1 Adapter Compatibility', () => {
         /from\s+['"]node:sqlite['"]|require\(\s*['"]node:sqlite['"]\s*\)/,
       );
       expect(content).not.toMatch(/from\s+['"][^'"]*\/sqlite(\.ts)?['"]/);
+    }
+  });
+
+  it('executes single-statement A.8 rate limiting and atomic A.9 branch guards cleanly through createD1Adapter', async () => {
+    const mock = createMockD1BackedBySqlite();
+    const env = { SHIPVERSE_OWNER_PASSCODE: 'D1TestPasscode#2026', SHIPVERSE_ENV: 'test' };
+    try {
+      const adapter = createD1Adapter(mock.d1);
+      const req = (urlPath: string, init: RequestInit = {}, token?: string) =>
+        new Request(`http://localhost:3000${urlPath}`, {
+          ...init,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'shipverse',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(init.headers ?? {}),
+          },
+        });
+
+      // A.8 concurrent burst through D1 adapter
+      const burst = await Promise.all(
+        Array.from({ length: 14 }, (_, i) =>
+          handleApiRequest(
+            req('/api/auth/platform/login', {
+              method: 'POST',
+              headers: { 'cf-connecting-ip': '203.0.113.150' },
+              body: JSON.stringify({
+                email: `d1-spray-${i}@shipverse.test`,
+                password: 'WrongPassword!2026',
+              }),
+            }),
+            adapter,
+            env,
+          ),
+        ),
+      );
+      expect(burst.filter((r) => r.status === 401).length).toBe(10);
+      expect(burst.filter((r) => r.status === 429).length).toBe(4);
+
+      // A.9 setup + archive vs move through D1 adapter
+      const ownerRes = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'D1 Owner',
+            email: 'owner@d1.test',
+            password: 'OwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        adapter,
+        env,
+      );
+      const { token: ownerToken } = (await ownerRes.json()) as { token: string };
+
+      const coRes = await handleApiRequest(
+        req(
+          '/api/platform/tenants',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              nameAr: 'شركة D1 اختبار',
+              slug: 'd1-guard-co',
+              email: 'co@d1.test',
+              phone: '0500001122',
+              hqCity: 'Riyadh',
+              adminName: 'D1 Admin',
+              adminEmail: 'admin@d1.test',
+              adminPassword: 'AdminPassword!2026',
+            }),
+          },
+          ownerToken,
+        ),
+        adapter,
+        env,
+      );
+      const co = (await coRes.json()) as { tenantId: string; branchId: string };
+
+      const loginRes = await handleApiRequest(
+        req('/api/auth/tenant/login', {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin@d1.test', password: 'AdminPassword!2026' }),
+        }),
+        adapter,
+        env,
+      );
+      const { token: adminToken } = (await loginRes.json()) as { token: string };
+
+      const brRes = await handleApiRequest(
+        req(
+          '/api/tenant/branches',
+          {
+            method: 'POST',
+            body: JSON.stringify({ code: 'D1B', nameAr: 'فرع D1', city: 'Jeddah' }),
+          },
+          adminToken,
+        ),
+        adapter,
+        env,
+      );
+      const { id: brId } = (await brRes.json()) as { id: string };
+
+      const dupArchive = await Promise.all(
+        Array.from({ length: 4 }, () =>
+          handleApiRequest(
+            req(`/api/tenant/branches/${brId}`, { method: 'DELETE' }, adminToken),
+            adapter,
+            env,
+          ),
+        ),
+      );
+      expect(dupArchive.filter((r) => r.status === 200).length).toBe(1);
+      expect(dupArchive.filter((r) => r.status === 404).length).toBe(3);
+
+      const audits = await adapter.first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM audit_logs WHERE tenant_id = ? AND action = 'branch.archived' AND resource_id = ?`,
+        [co.tenantId, brId],
+      );
+      expect(Number(audits?.count ?? 0)).toBe(1);
+    } finally {
+      mock.close();
     }
   });
 });

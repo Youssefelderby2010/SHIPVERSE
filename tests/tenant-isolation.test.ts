@@ -1054,4 +1054,357 @@ describe('Tenant Isolation & Authorization Enforcement', () => {
       db.close?.();
     }
   });
+
+  it('guards updateTenantUser and updateCourier UPDATE queries against archived/cross-tenant branches and never writes fake success audit logs (A.9 move race)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    const env = { SHIPVERSE_OWNER_PASSCODE: 'OwnerSecret#2026!', SHIPVERSE_ENV: 'test' };
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+
+      const ownerRes = await handleApiRequest(
+        api('/api/setup/owner', undefined, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        db,
+        env,
+      );
+      const { token: ownerToken } = (await ownerRes.json()) as { token: string };
+
+      const createA = await handleApiRequest(
+        api('/api/platform/tenants', ownerToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: 'شركة نقل ألف',
+            slug: 'move-alpha',
+            email: 'a@move.test',
+            phone: '0501112233',
+            hqCity: 'Riyadh',
+            adminName: 'Admin A',
+            adminEmail: 'admin.a@move.test',
+            adminPassword: 'AlphaPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      const tenantA = (await createA.json()) as { tenantId: string; branchId: string };
+
+      const createB = await handleApiRequest(
+        api('/api/platform/tenants', ownerToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: 'شركة نقل باء',
+            slug: 'move-beta',
+            email: 'b@move.test',
+            phone: '0502223344',
+            hqCity: 'Jeddah',
+            adminName: 'Admin B',
+            adminEmail: 'admin.b@move.test',
+            adminPassword: 'BetaPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      const tenantB = (await createB.json()) as { tenantId: string; branchId: string };
+
+      await db.run(
+        `UPDATE tenant_subscriptions SET max_branches = 30, max_users = 30, max_couriers = 30 WHERE tenant_id = ?`,
+        [tenantA.tenantId],
+      );
+
+      const loginA = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin.a@move.test', password: 'AlphaPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      const { token: tokenA } = (await loginA.json()) as { token: string };
+
+      // Create user and courier in HQ
+      const userRes = await handleApiRequest(
+        api('/api/tenant/users', tokenA, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Movable Staff',
+            email: 'move.staff@move.test',
+            password: 'StaffPassword!2026',
+            branchId: tenantA.branchId,
+            roleCode: 'operations_staff',
+          }),
+        }),
+        db,
+        env,
+      );
+      const { id: userId } = (await userRes.json()) as { id: string };
+
+      const staffLogin = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'move.staff@move.test', password: 'StaffPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      const { token: staffToken } = (await staffLogin.json()) as { token: string };
+
+      const courierRes = await handleApiRequest(
+        api('/api/tenant/couriers', tokenA, {
+          method: 'POST',
+          body: JSON.stringify({
+            branchId: tenantA.branchId,
+            code: 'MV01',
+            fullName: 'Movable Courier',
+            phone: '0551112233',
+            vehicleType: 'van',
+          }),
+        }),
+        db,
+        env,
+      );
+      const { id: courierId } = (await courierRes.json()) as { id: string };
+
+      // 1. Cross-tenant move is rejected with zero success audit
+      const crossUserMove = await handleApiRequest(
+        api(`/api/tenant/users/${userId}`, tokenA, {
+          method: 'PATCH',
+          body: JSON.stringify({ fullName: 'Movable Staff', branchId: tenantB.branchId }),
+        }),
+        db,
+        env,
+      );
+      expect(crossUserMove.status).toBe(404);
+
+      const crossCourierMove = await handleApiRequest(
+        api(`/api/tenant/couriers/${courierId}`, tokenA, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            branchId: tenantB.branchId,
+            fullName: 'Movable Courier',
+            phone: '0551112233',
+            vehicleType: 'van',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(crossCourierMove.status).toBe(404);
+
+      // 2. Direct race simulation: branch gets archived AFTER assertBranchBelongsToTenant
+      // and right BEFORE the UPDATE batch executes for updateTenantUser (with role + suspend)
+      const targetUserBrRes = await handleApiRequest(
+        api('/api/tenant/branches', tokenA, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'TU1', nameAr: 'فرع هدف مستخدم', city: 'Khobar' }),
+        }),
+        db,
+        env,
+      );
+      const { id: targetUserBrId } = (await targetUserBrRes.json()) as { id: string };
+
+      const originalBatch = db.batch.bind(db);
+      let archiveUserTargetBeforeUpdate = true;
+      db.batch = async (stmts) => {
+        if (
+          archiveUserTargetBeforeUpdate &&
+          stmts.some((s) => /UPDATE\s+users\s+SET/i.test(s.sql))
+        ) {
+          archiveUserTargetBeforeUpdate = false;
+          const ts = new Date().toISOString();
+          await db.run(
+            `UPDATE branches SET status = 'archived', deleted_at = ?, updated_at = ? WHERE id = ?`,
+            [ts, ts, targetUserBrId],
+          );
+        }
+        return originalBatch(stmts);
+      };
+
+      const racedUserMove = await handleApiRequest(
+        api(`/api/tenant/users/${userId}`, tokenA, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            fullName: 'Should Fail',
+            branchId: targetUserBrId,
+            roleCode: 'branch_manager',
+            status: 'suspended',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(racedUserMove.status).toBe(404);
+
+      // User row, role, and active session MUST be completely unchanged; zero fake user.updated audit
+      const userAfterRace = await db.first<{
+        branch_id: string;
+        status: string;
+        full_name: string;
+      }>(`SELECT branch_id, status, full_name FROM users WHERE id = ?`, [userId]);
+      expect(userAfterRace?.branch_id).toBe(tenantA.branchId);
+      expect(userAfterRace?.status).toBe('active');
+      expect(userAfterRace?.full_name).toBe('Movable Staff');
+
+      const staffRoleAfterRace = await db.first<{ code: string }>(
+        `SELECT r.code FROM user_roles ur INNER JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?`,
+        [userId],
+      );
+      expect(staffRoleAfterRace?.code).toBe('operations_staff');
+
+      const staffMeAfterRace = await handleApiRequest(api('/api/auth/me', staffToken), db, env);
+      expect(((await staffMeAfterRace.json()) as { authenticated: boolean }).authenticated).toBe(
+        true,
+      );
+
+      const fakeUserAudit = await db.first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM audit_logs WHERE tenant_id = ? AND action = 'user.updated' AND resource_id = ?`,
+        [tenantA.tenantId, userId],
+      );
+      expect(Number(fakeUserAudit?.count ?? 0)).toBe(0);
+
+      const deniedUserAudit = await db.first<{ outcome: string; metadata_json: string | null }>(
+        `SELECT outcome, metadata_json FROM audit_logs
+         WHERE tenant_id = ? AND action = 'user.update' AND resource_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        [tenantA.tenantId, userId],
+      );
+      expect(deniedUserAudit?.outcome).toBe('denied');
+      expect(deniedUserAudit?.metadata_json ?? '').toContain('target_branch_unavailable');
+
+      // 3. Direct race simulation for updateCourier
+      const targetCourierBrRes = await handleApiRequest(
+        api('/api/tenant/branches', tokenA, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'TC1', nameAr: 'فرع هدف مندوب', city: 'Abha' }),
+        }),
+        db,
+        env,
+      );
+      const { id: targetCourierBrId } = (await targetCourierBrRes.json()) as { id: string };
+
+      let archiveCourierTargetBeforeUpdate = true;
+      db.batch = async (stmts) => {
+        if (
+          archiveCourierTargetBeforeUpdate &&
+          stmts.some((s) => /UPDATE\s+couriers\s+SET/i.test(s.sql))
+        ) {
+          archiveCourierTargetBeforeUpdate = false;
+          const ts = new Date().toISOString();
+          await db.run(
+            `UPDATE branches SET status = 'archived', deleted_at = ?, updated_at = ? WHERE id = ?`,
+            [ts, ts, targetCourierBrId],
+          );
+        }
+        return originalBatch(stmts);
+      };
+
+      const racedCourierMove = await handleApiRequest(
+        api(`/api/tenant/couriers/${courierId}`, tokenA, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            branchId: targetCourierBrId,
+            fullName: 'Should Not Move',
+            phone: '0551112233',
+            vehicleType: 'van',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(racedCourierMove.status).toBe(404);
+      db.batch = originalBatch;
+
+      const courierAfterRace = await db.first<{ branch_id: string; full_name: string }>(
+        `SELECT branch_id, full_name FROM couriers WHERE id = ?`,
+        [courierId],
+      );
+      expect(courierAfterRace?.branch_id).toBe(tenantA.branchId);
+      expect(courierAfterRace?.full_name).toBe('Movable Courier');
+
+      const fakeCourierAudit = await db.first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM audit_logs WHERE tenant_id = ? AND action = 'courier.updated' AND resource_id = ?`,
+        [tenantA.tenantId, courierId],
+      );
+      expect(Number(fakeCourierAudit?.count ?? 0)).toBe(0);
+
+      const deniedCourierAudit = await db.first<{ outcome: string; metadata_json: string | null }>(
+        `SELECT outcome, metadata_json FROM audit_logs
+         WHERE tenant_id = ? AND action = 'courier.update' AND resource_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        [tenantA.tenantId, courierId],
+      );
+      expect(deniedCourierAudit?.outcome).toBe('denied');
+      expect(deniedCourierAudit?.metadata_json ?? '').toContain('target_branch_unavailable');
+
+      // 4. Concurrent Promise.all move-user + move-courier + archive-branch invariant
+      for (let i = 0; i < 6; i++) {
+        const brRes = await handleApiRequest(
+          api('/api/tenant/branches', tokenA, {
+            method: 'POST',
+            body: JSON.stringify({ code: `MVB${i}`, nameAr: `فرع نقل ${i}`, city: 'Riyadh' }),
+          }),
+          db,
+          env,
+        );
+        const { id: brId } = (await brRes.json()) as { id: string };
+
+        await Promise.all([
+          handleApiRequest(
+            api(`/api/tenant/branches/${brId}`, tokenA, { method: 'DELETE' }),
+            db,
+            env,
+          ),
+          handleApiRequest(
+            api(`/api/tenant/users/${userId}`, tokenA, {
+              method: 'PATCH',
+              body: JSON.stringify({ fullName: 'Movable Staff', branchId: brId }),
+            }),
+            db,
+            env,
+          ),
+          handleApiRequest(
+            api(`/api/tenant/couriers/${courierId}`, tokenA, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                branchId: brId,
+                fullName: 'Movable Courier',
+                phone: '0551112233',
+                vehicleType: 'van',
+              }),
+            }),
+            db,
+            env,
+          ),
+        ]);
+
+        const brState = await db.first<{ deleted_at: string | null }>(
+          `SELECT deleted_at FROM branches WHERE id = ?`,
+          [brId],
+        );
+        if (brState?.deleted_at !== null) {
+          const usersInArchived = await db.first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM users
+             WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+            [tenantA.tenantId, brId],
+          );
+          const couriersInArchived = await db.first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM couriers
+             WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+            [tenantA.tenantId, brId],
+          );
+          expect(Number(usersInArchived?.count ?? 0)).toBe(0);
+          expect(Number(couriersInArchived?.count ?? 0)).toBe(0);
+        }
+      }
+    } finally {
+      db.close?.();
+    }
+  });
 });

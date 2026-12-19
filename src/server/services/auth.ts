@@ -168,10 +168,11 @@ async function releaseLoginAttemptSlots(
 
 /**
  * Atomically reserves a failure slot in both the email bucket (max 5 / 15m) and,
- * when a trusted IP is present, the per-IP bucket (max 10 / 15m) inside a single
- * transaction before password verification runs. This closes the check-then-insert
- * race window under concurrent requests on both SQLite and Cloudflare D1 without
- * requiring any schema migration.
+ * when a trusted IP is present, the per-IP bucket (max 10 / 15m) in ONE single
+ * SQL INSERT...SELECT statement before password verification runs. Because both
+ * rows are emitted by a single statement, either both rows are inserted (changes = 2)
+ * or zero rows are inserted (changes = 0) — eliminating any partial-reservation
+ * window on both SQLite and Cloudflare D1 without requiring any schema migration.
  *
  * - On failed authentication, the reserved success=0 row(s) stay as the failure record.
  * - On successful authentication, the email row is flipped to success=1 and the IP row
@@ -213,7 +214,10 @@ async function reserveLoginAttemptSlots(
         RATE_LIMIT_MAX_FAILURES,
       ],
     );
-    if ((emailResult.changes ?? 0) === 0) {
+    if ((emailResult.changes ?? 0) !== 1) {
+      if ((emailResult.changes ?? 0) > 0) {
+        await releaseLoginAttemptSlots(db, { emailAttemptId, ipAttemptId: null });
+      }
       throw new AppError(
         429,
         'TOO_MANY_ATTEMPTS',
@@ -225,77 +229,52 @@ async function reserveLoginAttemptSlots(
 
   const ipHash = hashToken(`${attemptType}:ip:${trustedIp}`);
   const ipAttemptId = generateId('att');
-  const results = await db.batch([
-    {
-      sql: `INSERT INTO auth_attempts (id, identifier_hash, ip_address, attempt_type, success, created_at)
-            SELECT ?, ?, ?, ?, 0, ?
-            WHERE (
-              SELECT COUNT(*)
-              FROM auth_attempts
-              WHERE identifier_hash = ?
-                AND attempt_type = ?
-                AND success = 0
-                AND created_at >= ?
-            ) < ?
-            AND (
-              SELECT COUNT(*)
-              FROM auth_attempts
-              WHERE identifier_hash = ?
-                AND attempt_type = ?
-                AND success = 0
-                AND created_at >= ?
-            ) < ?`,
-      params: [
-        emailAttemptId,
-        emailHash,
-        trustedIp,
-        attemptType,
-        now,
-        emailHash,
-        attemptType,
-        windowStart,
-        RATE_LIMIT_MAX_FAILURES,
-        ipHash,
-        attemptType,
-        windowStart,
-        LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
-      ],
-    },
-    {
-      sql: `INSERT INTO auth_attempts (id, identifier_hash, ip_address, attempt_type, success, created_at)
-            SELECT ?, ?, ?, ?, 0, ?
-            WHERE EXISTS (SELECT 1 FROM auth_attempts WHERE id = ?)
-              AND (
-                SELECT COUNT(*)
-                FROM auth_attempts
-                WHERE identifier_hash = ?
-                  AND attempt_type = ?
-                  AND success = 0
-                  AND created_at >= ?
-              ) < ?`,
-      params: [
-        ipAttemptId,
-        ipHash,
-        trustedIp,
-        attemptType,
-        now,
-        emailAttemptId,
-        ipHash,
-        attemptType,
-        windowStart,
-        LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
-      ],
-    },
-  ]);
+  const reserveResult = await db.run(
+    `INSERT INTO auth_attempts (id, identifier_hash, ip_address, attempt_type, success, created_at)
+     SELECT seed.id, seed.identifier_hash, ?, ?, 0, ?
+     FROM (
+       SELECT ? AS id, ? AS identifier_hash
+       UNION ALL
+       SELECT ? AS id, ? AS identifier_hash
+     ) AS seed
+     WHERE (
+       SELECT COUNT(*)
+       FROM auth_attempts
+       WHERE identifier_hash = ?
+         AND attempt_type = ?
+         AND success = 0
+         AND created_at >= ?
+     ) < ?
+     AND (
+       SELECT COUNT(*)
+       FROM auth_attempts
+       WHERE identifier_hash = ?
+         AND attempt_type = ?
+         AND success = 0
+         AND created_at >= ?
+     ) < ?`,
+    [
+      trustedIp,
+      attemptType,
+      now,
+      emailAttemptId,
+      emailHash,
+      ipAttemptId,
+      ipHash,
+      emailHash,
+      attemptType,
+      windowStart,
+      RATE_LIMIT_MAX_FAILURES,
+      ipHash,
+      attemptType,
+      windowStart,
+      LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
+    ],
+  );
 
-  const emailReserved = (results[0]?.changes ?? 0) > 0;
-  const ipReserved = (results[1]?.changes ?? 0) > 0;
-  if (!emailReserved || !ipReserved) {
-    if (emailReserved || ipReserved) {
-      await releaseLoginAttemptSlots(db, {
-        emailAttemptId: emailReserved ? emailAttemptId : null,
-        ipAttemptId: ipReserved ? ipAttemptId : null,
-      });
+  if ((reserveResult.changes ?? 0) !== 2) {
+    if ((reserveResult.changes ?? 0) > 0) {
+      await releaseLoginAttemptSlots(db, { emailAttemptId, ipAttemptId });
     }
     throw new AppError(
       429,
