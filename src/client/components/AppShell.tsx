@@ -44,6 +44,7 @@ export function AppShell({
   activeNav,
   onSelectNav,
   onSignOut,
+  headerActions,
   children,
 }: {
   locale: Locale;
@@ -54,6 +55,7 @@ export function AppShell({
   activeNav: string;
   onSelectNav: (id: string) => void;
   onSignOut: () => void;
+  headerActions?: ReactNode;
   children: ReactNode;
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -62,6 +64,12 @@ export function AppShell({
   const isRtl = locale === 'ar';
   const allItems = navGroups.flatMap((g) => g.items);
   const activeItem = allItems.find((item) => item.id === activeNav);
+  const bottomPinnedItems = allItems.slice(0, 4);
+  const overflowItems = allItems.slice(4);
+  const hasOverflowBadge = overflowItems.some(
+    (item) => typeof item.badgeCount === 'number' && item.badgeCount > 0,
+  );
+  const isOverflowActive = overflowItems.some((item) => item.id === activeNav);
 
   useEffect(() => {
     try {
@@ -95,7 +103,7 @@ export function AppShell({
       <div className="flex flex-col h-full bg-[var(--sv-sidebar-bg)]">
         {/* Brand header */}
         <div
-          className={`h-16 flex items-center border-b border-[var(--sv-border)] shrink-0 ${
+          className={`min-h-14 lg:h-16 pt-safe flex items-center border-b border-[var(--sv-border)] shrink-0 ${
             isCollapsed ? 'justify-center px-2' : 'justify-between px-4'
           }`}
         >
@@ -120,7 +128,7 @@ export function AppShell({
             <button
               type="button"
               onClick={() => setMobileOpen(false)}
-              className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] cursor-pointer"
+              className="w-10 h-10 inline-flex items-center justify-center rounded-xl text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] active:scale-95 transition-all cursor-pointer"
               aria-label={t(locale, 'close')}
               title={t(locale, 'close')}
             >
@@ -157,8 +165,12 @@ export function AppShell({
                     aria-label={item.label}
                     aria-current={isActive ? 'page' : undefined}
                     className={`w-full flex items-center ${
-                      isCollapsed ? 'justify-center px-0 h-10' : 'justify-between px-3 h-10'
-                    } text-sm font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35 ${
+                      isCollapsed
+                        ? 'justify-center px-0 h-10'
+                        : isMobileDrawer
+                          ? 'justify-between px-3 min-h-[44px]'
+                          : 'justify-between px-3 h-10'
+                    } text-sm font-medium rounded-xl sm:rounded-lg border transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35 ${
                       isActive
                         ? 'bg-[var(--sv-nav-active-bg)] border-[var(--sv-nav-active-border)] text-[var(--sv-nav-active-text)]'
                         : 'border-transparent text-[var(--sv-text-muted)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)]'
@@ -207,7 +219,11 @@ export function AppShell({
         ) : null}
 
         {/* User Profile & Sign Out */}
-        <div className="p-3 border-t border-[var(--sv-border)] shrink-0 space-y-2.5">
+        <div
+          className={`p-3 border-t border-[var(--sv-border)] shrink-0 space-y-2.5 ${
+            isMobileDrawer ? 'pb-[max(0.75rem,env(safe-area-inset-bottom))]' : ''
+          }`}
+        >
           {!isCollapsed ? (
             <div className="flex items-center gap-3 px-1">
               <div
@@ -232,9 +248,9 @@ export function AppShell({
             onClick={onSignOut}
             title={t(locale, 'signOut')}
             aria-label={t(locale, 'signOut')}
-            className={`w-full h-9 flex items-center justify-center ${
+            className={`w-full ${isMobileDrawer ? 'min-h-[44px]' : 'h-9'} flex items-center justify-center ${
               isCollapsed ? 'px-0' : 'gap-2 px-3'
-            } text-xs font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] hover:text-[var(--sv-text)] transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35`}
+            } text-xs font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl sm:rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] hover:text-[var(--sv-text)] transition-all active:scale-[0.98] cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35`}
           >
             <AppIcon name="signOut" variant="table" />
             {!isCollapsed ? <span>{t(locale, 'signOut')}</span> : null}
@@ -257,68 +273,162 @@ export function AppShell({
 
       {/* Mobile drawer navigation */}
       {mobileOpen ? (
-        <div className="fixed inset-0 z-40 lg:hidden flex sv-animate-overlay">
+        <div className="fixed inset-0 z-50 lg:hidden flex sv-animate-overlay">
           <div
-            className="fixed inset-0 bg-[var(--sv-overlay)]"
+            className="fixed inset-0 bg-[var(--sv-overlay)] backdrop-blur-[2px]"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="relative z-50 w-72 max-w-[85vw] h-full border-e border-[var(--sv-border)] shadow-xl">
+          <aside className="relative z-10 w-[82vw] max-w-[320px] h-full border-e border-[var(--sv-border)] shadow-2xl">
             {renderSidebarContent(true)}
           </aside>
         </div>
       ) : null}
 
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Sticky enterprise header */}
-        <header className="sticky top-0 z-30 h-16 bg-[var(--sv-surface)] border-b border-[var(--sv-border)] px-4 lg:px-8 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileOpen(true)}
-              className="lg:hidden w-9 h-9 inline-flex items-center justify-center rounded-lg border border-[var(--sv-border)] text-[var(--sv-text-muted)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] cursor-pointer"
-              aria-label={t(locale, 'openMenu')}
-              title={t(locale, 'openMenu')}
-            >
-              <AppIcon name="menu" variant="header" />
-            </button>
+        {/* Sticky enterprise frosted header */}
+        <header className="sticky top-0 z-30 pt-safe bg-[var(--sv-header-bg)] backdrop-blur-md border-b border-[var(--sv-border)] shrink-0">
+          <div className="h-14 lg:h-16 px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-4">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileOpen(true)}
+                className="lg:hidden w-10 h-10 inline-flex items-center justify-center rounded-xl border border-[var(--sv-border)] bg-[var(--sv-surface)] text-[var(--sv-text-muted)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] active:scale-95 transition-all cursor-pointer shrink-0"
+                aria-label={t(locale, 'openMenu')}
+                title={t(locale, 'openMenu')}
+              >
+                <AppIcon name="menu" variant="header" />
+              </button>
 
-            <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="text-[var(--sv-text-subtle)] whitespace-nowrap hidden sm:inline truncate max-w-[200px]">
-                {user.subjectType === 'tenant' && user.tenantNameAr
-                  ? locale === 'ar'
-                    ? user.tenantNameAr
-                    : user.tenantNameEn || user.tenantNameAr
-                  : workspaceLabel}
-              </span>
-              <AppIcon
-                name={isRtl ? 'chevronLeft' : 'chevronRight'}
-                variant="inline"
-                className="text-[var(--sv-border-strong)] hidden sm:block"
-              />
-              <span className="font-semibold text-[var(--sv-text)] truncate">
-                {activeItem?.label}
-              </span>
+              <div className="flex items-center gap-2 text-sm min-w-0">
+                <span className="text-[var(--sv-text-subtle)] whitespace-nowrap hidden sm:inline truncate max-w-[200px]">
+                  {user.subjectType === 'tenant' && user.tenantNameAr
+                    ? locale === 'ar'
+                      ? user.tenantNameAr
+                      : user.tenantNameEn || user.tenantNameAr
+                    : workspaceLabel}
+                </span>
+                <AppIcon
+                  name={isRtl ? 'chevronLeft' : 'chevronRight'}
+                  variant="inline"
+                  className="text-[var(--sv-border-strong)] hidden sm:block"
+                />
+                <span className="font-semibold text-[var(--sv-text)] text-[15px] sm:text-sm truncate">
+                  {activeItem?.label}
+                </span>
+              </div>
             </div>
-          </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <ThemeToggle locale={locale} />
-            <button
-              type="button"
-              onClick={onToggleLocale}
-              title={t(locale, 'langSwitch')}
-              aria-label={t(locale, 'langSwitch')}
-              className="inline-flex items-center gap-1.5 h-9 px-2.5 sm:px-3 text-xs font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-[var(--sv-shadow-xs)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35"
-            >
-              <AppIcon name="language" variant="header" />
-              <span>{t(locale, 'langSwitch')}</span>
-            </button>
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {headerActions}
+              <ThemeToggle locale={locale} />
+              <button
+                type="button"
+                onClick={onToggleLocale}
+                title={t(locale, 'langSwitch')}
+                aria-label={t(locale, 'langSwitch')}
+                className="inline-flex items-center justify-center gap-1.5 min-w-[40px] h-10 sm:h-9 px-2.5 sm:px-3 text-xs font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl sm:rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer shadow-[var(--sv-shadow-xs)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35"
+              >
+                <AppIcon name="language" variant="header" className="hidden sm:block" />
+                <span className="sm:hidden font-semibold">{locale === 'ar' ? 'EN' : 'ع'}</span>
+                <span className="hidden sm:inline">{t(locale, 'langSwitch')}</span>
+              </button>
+            </div>
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1360px] w-full mx-auto sv-animate-view">
+        <main className="flex-1 px-3.5 py-4 sm:p-6 lg:p-8 pb-[calc(5rem+env(safe-area-inset-bottom))] lg:pb-8 max-w-[1360px] w-full mx-auto sv-animate-view">
           {children}
         </main>
+
+        {/* Thumb-zone mobile bottom navigation */}
+        <nav
+          aria-label={locale === 'ar' ? 'التنقل السريع' : 'Quick navigation'}
+          className="lg:hidden fixed bottom-0 inset-x-0 z-30 pb-safe bg-[var(--sv-header-bg)] backdrop-blur-md border-t border-[var(--sv-border)]"
+        >
+          <div
+            className={`grid h-[60px] ${
+              overflowItems.length > 0
+                ? 'grid-cols-5'
+                : bottomPinnedItems.length <= 1
+                  ? 'grid-cols-1'
+                  : bottomPinnedItems.length === 2
+                    ? 'grid-cols-2'
+                    : bottomPinnedItems.length === 3
+                      ? 'grid-cols-3'
+                      : 'grid-cols-4'
+            }`}
+          >
+            {bottomPinnedItems.map((item) => {
+              const isActive = item.id === activeNav;
+              const hasBadge = typeof item.badgeCount === 'number' && item.badgeCount > 0;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelectNav(item.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  aria-label={item.label}
+                  className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] px-1 transition-colors cursor-pointer active:scale-95 ${
+                    isActive
+                      ? 'text-[var(--sv-accent-text)] font-semibold'
+                      : 'text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)]'
+                  }`}
+                >
+                  {isActive ? (
+                    <span
+                      className="absolute top-0 inset-x-4 h-0.5 rounded-full bg-[var(--sv-accent)]"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <span className="relative">
+                    <AppIcon name={item.icon} variant="header" />
+                    {hasBadge ? (
+                      <span
+                        className="absolute -top-1 -end-1.5 w-2 h-2 rounded-full bg-[var(--sv-warning)] ring-2 ring-[var(--sv-surface)]"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                  </span>
+                  <span className="text-[10px] leading-tight truncate max-w-full">
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+
+            {overflowItems.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setMobileOpen(true)}
+                aria-label={locale === 'ar' ? 'المزيد' : 'More'}
+                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] px-1 transition-colors cursor-pointer active:scale-95 ${
+                  isOverflowActive || mobileOpen
+                    ? 'text-[var(--sv-accent-text)] font-semibold'
+                    : 'text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)]'
+                }`}
+              >
+                {isOverflowActive ? (
+                  <span
+                    className="absolute top-0 inset-x-4 h-0.5 rounded-full bg-[var(--sv-accent)]"
+                    aria-hidden="true"
+                  />
+                ) : null}
+                <span className="relative">
+                  <AppIcon name="menu" variant="header" />
+                  {hasOverflowBadge ? (
+                    <span
+                      className="absolute -top-1 -end-1.5 w-2 h-2 rounded-full bg-[var(--sv-warning)] ring-2 ring-[var(--sv-surface)]"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                </span>
+                <span className="text-[10px] leading-tight truncate max-w-full">
+                  {locale === 'ar' ? 'المزيد' : 'More'}
+                </span>
+              </button>
+            ) : null}
+          </div>
+        </nav>
       </div>
     </div>
   );

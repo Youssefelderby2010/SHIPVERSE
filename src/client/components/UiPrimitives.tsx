@@ -9,17 +9,39 @@ import { AppIcon, type ShipverseIconName } from '../icons.tsx';
  */
 export function StatusText({ status, locale }: { status: string; locale: Locale }) {
   const tone =
-    status === 'active' || status === 'approved' || status === 'success'
+    status === 'active' ||
+    status === 'approved' ||
+    status === 'success' ||
+    status === 'delivered' ||
+    status === 'collected' ||
+    status === 'settled' ||
+    status === 'completed' ||
+    status === 'resolved'
       ? 'text-[var(--sv-success-text)] bg-[var(--sv-success-soft)] border-[var(--sv-success-soft-border)]'
-      : status === 'pending_review' || status === 'trial' || status === 'past_due'
+      : status === 'pending_review' ||
+          status === 'trial' ||
+          status === 'past_due' ||
+          status === 'out_for_delivery' ||
+          status === 'in_transit' ||
+          status === 'picked_up' ||
+          status === 'requested' ||
+          status === 'investigating' ||
+          status === 'return_requested' ||
+          status === 'received_at_branch' ||
+          status === 'open'
         ? 'text-[var(--sv-warning-text)] bg-[var(--sv-warning-soft)] border-[var(--sv-warning-soft-border)]'
         : status === 'suspended' ||
             status === 'rejected' ||
             status === 'denied' ||
             status === 'failure' ||
-            status === 'cancelled'
+            status === 'cancelled' ||
+            status === 'delivery_failed' ||
+            status === 'disputed' ||
+            status === 'returned'
           ? 'text-[var(--sv-danger-text)] bg-[var(--sv-danger-soft)] border-[var(--sv-danger-soft-border)]'
-          : 'text-[var(--sv-text-muted)] bg-[var(--sv-surface-subtle)] border-[var(--sv-border)]';
+          : status === 'confirmed' || status === 'created'
+            ? 'text-[var(--sv-accent-text)] bg-[var(--sv-accent-soft)] border-[var(--sv-accent-soft-border)]'
+            : 'text-[var(--sv-text-muted)] bg-[var(--sv-surface-subtle)] border-[var(--sv-border)]';
 
   return (
     <span
@@ -49,25 +71,27 @@ export function KpiCard({
       : null;
 
   return (
-    <div className="bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl p-5 shadow-[var(--sv-shadow-xs)] hover:border-[var(--sv-border-strong)] transition-colors">
-      <div className="flex items-start justify-between gap-3">
-        <span className="text-xs font-medium text-[var(--sv-text-subtle)] leading-5">{label}</span>
-        <span className="w-8 h-8 rounded-lg bg-[var(--sv-surface-subtle)] border border-[var(--sv-border-subtle)] flex items-center justify-center text-[var(--sv-accent-text)] shrink-0">
+    <div className="bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-2xl sm:rounded-xl p-3.5 sm:p-5 shadow-[var(--sv-shadow-xs)] hover:border-[var(--sv-border-strong)] transition-colors min-w-0">
+      <div className="flex items-start justify-between gap-2 sm:gap-3">
+        <span className="text-[11px] sm:text-xs font-medium text-[var(--sv-text-subtle)] leading-4 sm:leading-5 min-w-0 break-words">
+          {label}
+        </span>
+        <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[var(--sv-surface-subtle)] border border-[var(--sv-border-subtle)] flex items-center justify-center text-[var(--sv-accent-text)] shrink-0">
           <AppIcon name={icon} variant="kpi" />
         </span>
       </div>
-      <div className="mt-3 flex items-baseline gap-2">
-        <span className="text-2xl sm:text-[28px] font-semibold tracking-tight text-[var(--sv-text)] tabular-nums">
+      <div className="mt-2.5 sm:mt-3 flex flex-wrap items-baseline gap-1.5 sm:gap-2 min-w-0">
+        <span className="text-xl sm:text-[28px] font-semibold tracking-tight text-[var(--sv-text)] tabular-nums truncate">
           {value}
         </span>
         {sublabel ? (
-          <span className="text-xs font-medium text-[var(--sv-text-subtle)] tabular-nums">
+          <span className="text-[11px] sm:text-xs font-medium text-[var(--sv-text-subtle)] tabular-nums truncate">
             {sublabel}
           </span>
         ) : null}
       </div>
       {pct !== null ? (
-        <div className="mt-3.5 h-1.5 w-full bg-[var(--sv-chart-track)] rounded-full overflow-hidden">
+        <div className="mt-3 sm:mt-3.5 h-1.5 w-full bg-[var(--sv-chart-track)] rounded-full overflow-hidden">
           <div
             className="h-full rounded-full transition-all duration-300"
             style={{
@@ -115,8 +139,8 @@ export function SectionCard({
   padded?: boolean;
 }) {
   return (
-    <section className="bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl shadow-[var(--sv-shadow-xs)] overflow-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-[var(--sv-border-subtle)]">
+    <section className="bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-2xl sm:rounded-xl shadow-[var(--sv-shadow-xs)] overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[var(--sv-border-subtle)]">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-[var(--sv-text)]">{title}</h2>
           {subtitle ? (
@@ -125,7 +149,7 @@ export function SectionCard({
         </div>
         {action ? <div className="shrink-0">{action}</div> : null}
       </div>
-      <div className={padded ? 'p-5' : ''}>{children}</div>
+      <div className={padded ? 'p-4 sm:p-5' : ''}>{children}</div>
     </section>
   );
 }
@@ -166,7 +190,7 @@ export function DataToolbar({
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder={searchPlaceholder}
             aria-label={searchPlaceholder}
-            className="w-full h-9 ps-9 pe-3 text-sm bg-[var(--sv-surface-inset)] border border-[var(--sv-border)] rounded-lg text-[var(--sv-text)] placeholder:text-[var(--sv-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] transition-colors"
+            className="w-full min-h-[44px] sm:min-h-0 sm:h-9 ps-9 pe-3 text-base sm:text-sm bg-[var(--sv-surface-inset)] border border-[var(--sv-border)] rounded-xl sm:rounded-lg text-[var(--sv-text)] placeholder:text-[var(--sv-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] transition-colors"
           />
         </div>
         {filters ? (
@@ -227,7 +251,7 @@ export function IconButton({
       disabled={disabled}
       title={label}
       aria-label={label}
-      className={`inline-flex items-center justify-center w-8 h-8 rounded-lg border border-transparent transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35 ${toneClass}`}
+      className={`inline-flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border border-transparent transition-colors cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35 ${toneClass}`}
     >
       <AppIcon name={icon} variant="table" />
     </button>
@@ -351,7 +375,7 @@ export function Modal({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--sv-overlay)] p-4 sv-animate-overlay"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[var(--sv-overlay)] backdrop-blur-[2px] p-0 sm:p-4 sv-animate-overlay"
       role="dialog"
       aria-modal="true"
       aria-labelledby="shipverse-modal-title"
@@ -360,23 +384,32 @@ export function Modal({
       }}
     >
       <div
-        className={`w-full ${wide ? 'max-w-2xl' : 'max-w-lg'} bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl shadow-[var(--sv-shadow-modal)] max-h-[90vh] flex flex-col sv-animate-modal`}
+        className={`w-full ${wide ? 'sm:max-w-2xl' : 'sm:max-w-lg'} bg-[var(--sv-surface)] border-t sm:border border-[var(--sv-border)] rounded-t-3xl sm:rounded-xl shadow-[var(--sv-shadow-modal)] max-h-[92dvh] sm:max-h-[90vh] flex flex-col sv-animate-modal`}
       >
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-[var(--sv-border)] shrink-0">
-          <h2 id="shipverse-modal-title" className="text-base font-semibold text-[var(--sv-text)]">
+        {/* Mobile sheet drag handle */}
+        <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0" aria-hidden="true">
+          <span className="w-10 h-1 rounded-full bg-[var(--sv-border-strong)]" />
+        </div>
+        <div className="flex items-center justify-between gap-4 px-5 sm:px-6 py-3 sm:py-4 border-b border-[var(--sv-border)] shrink-0">
+          <h2
+            id="shipverse-modal-title"
+            className="text-base font-semibold text-[var(--sv-text)] truncate"
+          >
             {title}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 inline-flex items-center justify-center rounded-lg text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35"
+            className="w-10 h-10 sm:w-8 sm:h-8 inline-flex items-center justify-center rounded-xl sm:rounded-lg text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] transition-colors cursor-pointer shrink-0 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35"
             aria-label={closeLabel}
             title={closeLabel}
           >
             <AppIcon name="close" variant="action" />
           </button>
         </div>
-        <div className="p-6 overflow-y-auto">{children}</div>
+        <div className="p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:pb-6 overflow-y-auto overscroll-contain">
+          {children}
+        </div>
       </div>
     </div>
   );
@@ -401,34 +434,34 @@ export function FormField({
 }
 
 export const inputClass =
-  'w-full h-10 px-3 text-sm bg-[var(--sv-surface-inset)] border border-[var(--sv-border-strong)] rounded-lg text-[var(--sv-text)] placeholder:text-[var(--sv-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] disabled:opacity-60 disabled:bg-[var(--sv-surface-subtle)] transition-colors';
+  'w-full min-h-[44px] sm:min-h-0 sm:h-10 px-3 text-base sm:text-sm bg-[var(--sv-surface-inset)] border border-[var(--sv-border-strong)] rounded-xl sm:rounded-lg text-[var(--sv-text)] placeholder:text-[var(--sv-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] disabled:opacity-60 disabled:bg-[var(--sv-surface-subtle)] transition-colors';
 
 export const textareaClass =
-  'w-full px-3 py-2.5 text-sm bg-[var(--sv-surface-inset)] border border-[var(--sv-border-strong)] rounded-lg text-[var(--sv-text)] placeholder:text-[var(--sv-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] disabled:opacity-60 disabled:bg-[var(--sv-surface-subtle)] transition-colors';
+  'w-full px-3 py-2.5 text-base sm:text-sm bg-[var(--sv-surface-inset)] border border-[var(--sv-border-strong)] rounded-xl sm:rounded-lg text-[var(--sv-text)] placeholder:text-[var(--sv-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] disabled:opacity-60 disabled:bg-[var(--sv-surface-subtle)] transition-colors';
 
 export const filterSelectClass =
-  'h-9 px-3 text-xs font-medium bg-[var(--sv-surface-inset)] border border-[var(--sv-border)] rounded-lg text-[var(--sv-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] transition-colors cursor-pointer';
+  'min-h-[40px] sm:min-h-0 sm:h-9 px-3 text-xs font-medium bg-[var(--sv-surface-inset)] border border-[var(--sv-border)] rounded-xl sm:rounded-lg text-[var(--sv-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--sv-accent)]/25 focus:border-[var(--sv-accent)] transition-colors cursor-pointer';
 
 export const primaryBtnClass =
-  'inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-medium text-[var(--sv-accent-contrast)] bg-[var(--sv-accent)] hover:bg-[var(--sv-accent-hover)] rounded-lg shadow-[var(--sv-shadow-xs)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/40';
+  'inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-0 sm:h-10 px-4 text-sm font-medium text-[var(--sv-accent-contrast)] bg-[var(--sv-accent)] hover:bg-[var(--sv-accent-hover)] rounded-xl sm:rounded-lg shadow-[var(--sv-shadow-xs)] transition-all active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/40';
 
 export const secondaryBtnClass =
-  'inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] rounded-lg shadow-[var(--sv-shadow-xs)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/30';
+  'inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-0 sm:h-10 px-4 text-sm font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] rounded-xl sm:rounded-lg shadow-[var(--sv-shadow-xs)] transition-all active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/30';
 
 export const dangerBtnClass =
-  'inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-medium text-white bg-[var(--sv-danger)] hover:bg-[var(--sv-danger-hover)] rounded-lg shadow-[var(--sv-shadow-xs)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/40';
+  'inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-0 sm:h-10 px-4 text-sm font-medium text-white bg-[var(--sv-danger)] hover:bg-[var(--sv-danger-hover)] rounded-xl sm:rounded-lg shadow-[var(--sv-shadow-xs)] transition-all active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/40';
 
 export const errorBannerClass =
-  'px-4 py-3 text-sm text-[var(--sv-danger-text)] bg-[var(--sv-danger-soft)] border border-[var(--sv-danger-soft-border)] rounded-lg';
+  'px-4 py-3 text-sm text-[var(--sv-danger-text)] bg-[var(--sv-danger-soft)] border border-[var(--sv-danger-soft-border)] rounded-xl sm:rounded-lg';
 
 export const noticeBannerClass =
-  'px-4 py-3 text-sm text-[var(--sv-accent-text)] bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-soft-border)] rounded-lg';
+  'px-4 py-3 text-sm text-[var(--sv-accent-text)] bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-soft-border)] rounded-xl sm:rounded-lg';
 
 export const warningBannerClass =
-  'px-3.5 py-2.5 text-xs text-[var(--sv-warning-text)] bg-[var(--sv-warning-soft)] border border-[var(--sv-warning-soft-border)] rounded-lg';
+  'px-3.5 py-2.5 text-xs text-[var(--sv-warning-text)] bg-[var(--sv-warning-soft)] border border-[var(--sv-warning-soft-border)] rounded-xl sm:rounded-lg';
 
 export const tableCardClass =
-  'bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl overflow-x-auto shadow-[var(--sv-shadow-xs)]';
+  'bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-2xl sm:rounded-xl overflow-x-auto [-webkit-overflow-scrolling:touch] shadow-[var(--sv-shadow-xs)]';
 
 export const tableHeadClass =
   'bg-[var(--sv-surface-subtle)] border-b border-[var(--sv-border)] text-xs font-medium text-[var(--sv-text-muted)]';

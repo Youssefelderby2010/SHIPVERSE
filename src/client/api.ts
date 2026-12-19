@@ -52,3 +52,26 @@ export async function apiRequest<T>(
 
   return data as T;
 }
+
+export async function apiDownloadBlob(path: string): Promise<Blob> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'shipverse',
+  };
+  if (memorySessionToken) {
+    headers.Authorization = `Bearer ${memorySessionToken}`;
+  }
+  const response = await fetch(path, {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  if (!response.ok) {
+    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new ApiError(
+      response.status,
+      typeof data.error === 'string' ? data.error : 'REQUEST_FAILED',
+      typeof data.message === 'string' ? data.message : 'Download failed.',
+    );
+  }
+  return response.blob();
+}

@@ -2,16 +2,30 @@ import { useCallback, useEffect, useState } from 'react';
 import type { BootstrapStatus, Locale, SessionUserInfo } from './shared/types.ts';
 import { apiRequest, setMemorySessionToken } from './client/api.ts';
 import { AuthView } from './client/components/AuthView.tsx';
+import { CourierPwaView } from './client/components/CourierPwaView.tsx';
 import { PlatformConsole } from './client/components/PlatformConsole.tsx';
+import { PublicTrackingView } from './client/components/PublicTrackingView.tsx';
+import { OfflineIndicator } from './client/components/PwaComponents.tsx';
 import { TenantConsole } from './client/components/TenantConsole.tsx';
 import { t } from './client/i18n.ts';
 import { BrandLogo } from './client/icons.tsx';
-import { ThemeProvider } from './client/theme.tsx';
+import { ThemeProvider, useTheme } from './client/theme.tsx';
+
+function getInitialTrackParam(): string {
+  if (typeof window === 'undefined') return '';
+  const params = new URLSearchParams(window.location.search);
+  return (params.get('track') ?? '').trim();
+}
 
 function AppContent() {
+  const { theme, toggleTheme } = useTheme();
   const [locale, setLocale] = useState<Locale>('ar');
   const [initializing, setInitializing] = useState(true);
   const [user, setUser] = useState<SessionUserInfo | null>(null);
+  const [initialTrackCode] = useState<string>(getInitialTrackParam);
+  const [showPublicTrack, setShowPublicTrack] = useState<boolean>(() =>
+    Boolean(getInitialTrackParam()),
+  );
   const [bootstrap, setBootstrap] = useState<BootstrapStatus>({
     ownerInitialized: true,
     passcodeRequired: false,
@@ -78,43 +92,87 @@ function AppContent() {
     );
   }
 
+  if (!user && showPublicTrack) {
+    return (
+      <>
+        <OfflineIndicator locale={locale} />
+        <PublicTrackingView
+          locale={locale}
+          theme={theme}
+          initialTrackingNumber={initialTrackCode}
+          onToggleLocale={handleToggleLocale}
+          onToggleTheme={toggleTheme}
+          onBackToLogin={() => setShowPublicTrack(false)}
+        />
+      </>
+    );
+  }
+
   if (!user) {
     return (
-      <AuthView
-        locale={locale}
-        onToggleLocale={handleToggleLocale}
-        bootstrap={bootstrap}
-        onAuthenticated={(authenticatedUser) => {
-          setUser(authenticatedUser);
-          setBootstrap((prev) => ({
-            ...prev,
-            ownerInitialized:
-              authenticatedUser.subjectType === 'platform' ? true : prev.ownerInitialized,
-            setupAllowed: authenticatedUser.subjectType === 'platform' ? false : prev.setupAllowed,
-          }));
-        }}
-      />
+      <>
+        <OfflineIndicator locale={locale} />
+        <AuthView
+          locale={locale}
+          onToggleLocale={handleToggleLocale}
+          onOpenTracking={() => setShowPublicTrack(true)}
+          bootstrap={bootstrap}
+          onAuthenticated={(authenticatedUser) => {
+            setShowPublicTrack(false);
+            setUser(authenticatedUser);
+            setBootstrap((prev) => ({
+              ...prev,
+              ownerInitialized:
+                authenticatedUser.subjectType === 'platform' ? true : prev.ownerInitialized,
+              setupAllowed:
+                authenticatedUser.subjectType === 'platform' ? false : prev.setupAllowed,
+            }));
+          }}
+        />
+      </>
     );
   }
 
   if (user.subjectType === 'platform') {
     return (
-      <PlatformConsole
+      <>
+        <OfflineIndicator locale={locale} />
+        <PlatformConsole
+          locale={locale}
+          onToggleLocale={handleToggleLocale}
+          user={user}
+          onSignOut={() => void handleSignOut()}
+        />
+      </>
+    );
+  }
+
+  if (user.subjectType === 'tenant' && user.role === 'courier') {
+    return (
+      <>
+        <OfflineIndicator locale={locale} />
+        <CourierPwaView
+          locale={locale}
+          theme={theme}
+          user={user}
+          onToggleLocale={handleToggleLocale}
+          onToggleTheme={toggleTheme}
+          onLogout={handleSignOut}
+        />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <OfflineIndicator locale={locale} />
+      <TenantConsole
         locale={locale}
         onToggleLocale={handleToggleLocale}
         user={user}
         onSignOut={() => void handleSignOut()}
       />
-    );
-  }
-
-  return (
-    <TenantConsole
-      locale={locale}
-      onToggleLocale={handleToggleLocale}
-      user={user}
-      onSignOut={() => void handleSignOut()}
-    />
+    </>
   );
 }
 

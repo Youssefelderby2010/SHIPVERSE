@@ -142,7 +142,19 @@ export async function getTenantOverview(
   const tenantId = auth.tenantId;
   const scopedBranchId = getScopedBranchId(auth);
 
-  const [tenant, sub, branches, users, couriers, audits] = await Promise.all([
+  const [
+    tenant,
+    sub,
+    branches,
+    users,
+    couriers,
+    audits,
+    shipmentsCount,
+    deliveredCount,
+    merchantsCount,
+    openComplaintsCount,
+    unreadNotificationsCount,
+  ] = await Promise.all([
     db.first<{
       id: string;
       slug: string;
@@ -205,6 +217,50 @@ export async function getTenantOverview(
           `SELECT COUNT(*) AS count FROM audit_logs WHERE tenant_id = ?`,
           [tenantId],
         ),
+    scopedBranchId
+      ? db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM shipments WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
+            [tenantId, scopedBranchId],
+          )
+          .catch(() => ({ count: 0 }))
+      : db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM shipments WHERE tenant_id = ? AND deleted_at IS NULL`,
+            [tenantId],
+          )
+          .catch(() => ({ count: 0 })),
+    scopedBranchId
+      ? db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM shipments WHERE tenant_id = ? AND branch_id = ? AND status = 'delivered' AND deleted_at IS NULL`,
+            [tenantId, scopedBranchId],
+          )
+          .catch(() => ({ count: 0 }))
+      : db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM shipments WHERE tenant_id = ? AND status = 'delivered' AND deleted_at IS NULL`,
+            [tenantId],
+          )
+          .catch(() => ({ count: 0 })),
+    db
+      .first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM merchants WHERE tenant_id = ? AND deleted_at IS NULL`,
+        [tenantId],
+      )
+      .catch(() => ({ count: 0 })),
+    db
+      .first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM complaints WHERE tenant_id = ? AND status IN ('open', 'investigating')`,
+        [tenantId],
+      )
+      .catch(() => ({ count: 0 })),
+    db
+      .first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM notifications WHERE tenant_id = ? AND (user_id IS NULL OR user_id = ?) AND is_read = 0`,
+        [tenantId, auth.userId],
+      )
+      .catch(() => ({ count: 0 })),
   ]);
 
   if (!tenant) {
@@ -233,6 +289,7 @@ export async function getTenantOverview(
           maxUsers: Number(sub.max_users),
           maxCouriers: Number(sub.max_couriers),
           endsAt: sub.ends_at,
+          isExpired: Boolean(sub.ends_at && Date.parse(sub.ends_at) <= Date.now()),
         }
       : null,
     counts: {
@@ -240,6 +297,11 @@ export async function getTenantOverview(
       users: Number(users?.count ?? 0),
       couriers: Number(couriers?.count ?? 0),
       auditLogs: Number(audits?.count ?? 0),
+      shipments: Number(shipmentsCount?.count ?? 0),
+      deliveredShipments: Number(deliveredCount?.count ?? 0),
+      merchants: Number(merchantsCount?.count ?? 0),
+      openComplaints: Number(openComplaintsCount?.count ?? 0),
+      unreadNotifications: Number(unreadNotificationsCount?.count ?? 0),
     },
   };
 }
@@ -251,6 +313,7 @@ export async function updateTenantProfile(
     nameAr: string;
     nameEn?: string | null;
     phone: string;
+    city?: string;
     timezone?: string;
     currencyCode?: string;
   },
@@ -259,7 +322,7 @@ export async function updateTenantProfile(
   assertPermission(auth, 'tenant.profile.write');
   const now = new Date().toISOString();
 
-  await db.batch([
+  const stmts: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
     {
       sql: `UPDATE tenants
             SET name_ar = ?,
@@ -279,6 +342,16 @@ export async function updateTenantProfile(
         auth.tenantId,
       ],
     },
+  ];
+  if (input.city) {
+    stmts.push({
+      sql: `UPDATE branches
+            SET city = ?, updated_at = ?
+            WHERE tenant_id = ? AND is_headquarters = 1 AND deleted_at IS NULL`,
+      params: [input.city, now, auth.tenantId],
+    });
+  }
+  stmts.push(
     buildAuditStatement({
       tenantId: auth.tenantId,
       actorType: 'tenant',
@@ -288,10 +361,12 @@ export async function updateTenantProfile(
       resourceType: 'tenant',
       resourceId: auth.tenantId,
       outcome: 'success',
-      metadata: { nameAr: input.nameAr },
+      metadata: { nameAr: input.nameAr, city: input.city ?? null },
       ipAddress: meta.ipAddress,
     }),
-  ]);
+  );
+
+  await db.batch(stmts);
 }
 
 export async function listBranches(
@@ -813,19 +888,35 @@ export async function listTenantUsers(
     roleMap.set(row.user_id, arr);
   }
 
-  return users.map((u) => ({
-    id: u.id,
-    branchId: u.branch_id,
-    branchNameAr: u.branch_name_ar,
-    email: u.email,
-    fullName: u.full_name,
-    phone: u.phone,
-    status: u.status,
-    roleCodes: roleMap.get(u.id) ?? [],
-    lastLoginAt: u.last_login_at,
-    createdAt: u.created_at,
-    updatedAt: u.updated_at,
-  }));
+  const courierLinks = await db
+    .all<{ user_id: string; courier_id: string; courier_name: string }>(
+      `SELECT l.user_id, l.courier_id, c.full_name AS courier_name
+       FROM courier_user_links l
+       INNER JOIN couriers c ON c.id = l.courier_id AND c.tenant_id = l.tenant_id
+       WHERE l.tenant_id = ?`,
+      [auth.tenantId],
+    )
+    .catch(() => []);
+  const courierMap = new Map(courierLinks.map((l) => [l.user_id, l]));
+
+  return users.map((u) => {
+    const link = courierMap.get(u.id);
+    return {
+      id: u.id,
+      branchId: u.branch_id,
+      branchNameAr: u.branch_name_ar,
+      linkedCourierId: link?.courier_id ?? null,
+      linkedCourierName: link?.courier_name ?? null,
+      email: u.email,
+      fullName: u.full_name,
+      phone: u.phone,
+      status: u.status,
+      roleCodes: roleMap.get(u.id) ?? [],
+      lastLoginAt: u.last_login_at,
+      createdAt: u.created_at,
+      updatedAt: u.updated_at,
+    };
+  });
 }
 
 export async function createTenantUser(
@@ -838,6 +929,7 @@ export async function createTenantUser(
     password: string;
     branchId?: string | null;
     roleCode: TenantRoleCode;
+    courierId?: string | null;
   },
   meta: RequestMeta,
 ): Promise<{ id: string }> {
@@ -865,6 +957,29 @@ export async function createTenantUser(
       'BRANCH_REQUIRED_FOR_MANAGER',
       'A branch must be assigned when creating a branch manager.',
     );
+  }
+
+  const normalizedCourierId = input.courierId?.trim() || null;
+  if (normalizedCourierId) {
+    const courierRow = await db.first<{ id: string; branch_id: string }>(
+      `SELECT id, branch_id FROM couriers
+       WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+      [normalizedCourierId, auth.tenantId],
+    );
+    if (!courierRow || (scopedBranchId !== null && courierRow.branch_id !== scopedBranchId)) {
+      throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your company.');
+    }
+    const existingLink = await db.first<{ user_id: string }>(
+      `SELECT user_id FROM courier_user_links WHERE tenant_id = ? AND courier_id = ?`,
+      [auth.tenantId, normalizedCourierId],
+    );
+    if (existingLink) {
+      throw new AppError(
+        409,
+        'COURIER_ALREADY_LINKED',
+        'This courier is already linked to another user account.',
+      );
+    }
   }
 
   const limits = await getTenantSubscriptionLimits(db, auth.tenantId);
@@ -897,7 +1012,7 @@ export async function createTenantUser(
 
   try {
     if (input.branchId) {
-      const [userInsert] = await db.batch([
+      const batchStmts: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
         {
           sql: `INSERT INTO users (
             id, tenant_id, branch_id, email, full_name, phone, password_hash, status, created_at, updated_at
@@ -936,6 +1051,26 @@ export async function createTenantUser(
             auth.tenantId,
           ],
         },
+      ];
+      if (normalizedCourierId) {
+        batchStmts.push({
+          sql: `INSERT INTO courier_user_links (tenant_id, user_id, courier_id, created_at)
+                SELECT ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND tenant_id = ?)
+                  AND EXISTS (SELECT 1 FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL)`,
+          params: [
+            auth.tenantId,
+            userId,
+            normalizedCourierId,
+            now,
+            userId,
+            auth.tenantId,
+            normalizedCourierId,
+            auth.tenantId,
+          ],
+        });
+      }
+      batchStmts.push(
         buildConditionalAuditStatement(
           {
             tenantId: auth.tenantId,
@@ -946,18 +1081,23 @@ export async function createTenantUser(
             resourceType: 'user',
             resourceId: userId,
             outcome: 'success',
-            metadata: { email: input.email, roleCode: input.roleCode },
+            metadata: {
+              email: input.email,
+              roleCode: input.roleCode,
+              courierId: normalizedCourierId,
+            },
             ipAddress: meta.ipAddress,
           },
           `EXISTS (SELECT 1 FROM users WHERE id = ? AND tenant_id = ?)`,
           [userId, auth.tenantId],
         ),
-      ]);
+      );
+      const [userInsert] = await db.batch(batchStmts);
       if ((userInsert?.changes ?? 0) === 0) {
         throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
       }
     } else {
-      await db.batch([
+      const batchStmts: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
         {
           sql: `INSERT INTO users (
             id, tenant_id, branch_id, email, full_name, phone, password_hash, status, created_at, updated_at
@@ -978,6 +1118,23 @@ export async function createTenantUser(
                 VALUES (?, ?, ?, ?, ?, ?)`,
           params: [userRoleId, auth.tenantId, userId, role.id, auth.userId, now],
         },
+      ];
+      if (normalizedCourierId) {
+        batchStmts.push({
+          sql: `INSERT INTO courier_user_links (tenant_id, user_id, courier_id, created_at)
+                SELECT ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL)`,
+          params: [
+            auth.tenantId,
+            userId,
+            normalizedCourierId,
+            now,
+            normalizedCourierId,
+            auth.tenantId,
+          ],
+        });
+      }
+      batchStmts.push(
         buildAuditStatement({
           tenantId: auth.tenantId,
           actorType: 'tenant',
@@ -987,14 +1144,25 @@ export async function createTenantUser(
           resourceType: 'user',
           resourceId: userId,
           outcome: 'success',
-          metadata: { email: input.email, roleCode: input.roleCode },
+          metadata: {
+            email: input.email,
+            roleCode: input.roleCode,
+            courierId: normalizedCourierId,
+          },
           ipAddress: meta.ipAddress,
         }),
-      ]);
+      );
+      await db.batch(batchStmts);
     }
   } catch (error) {
     if (isConstraintError(error)) {
-      throw new AppError(409, 'EMAIL_TAKEN', 'This email address is already registered.');
+      throw new AppError(
+        409,
+        normalizedCourierId ? 'USER_OR_COURIER_CONFLICT' : 'EMAIL_TAKEN',
+        normalizedCourierId
+          ? 'Email is already registered or courier is already linked to another user.'
+          : 'This email address is already registered.',
+      );
     }
     throw error;
   }
@@ -1012,6 +1180,7 @@ export async function updateTenantUser(
     branchId?: string | null;
     status?: 'active' | 'suspended';
     roleCode?: TenantRoleCode;
+    courierId?: string | null;
   },
   meta: RequestMeta,
 ): Promise<void> {
@@ -1087,6 +1256,30 @@ export async function updateTenantUser(
     await assertBranchBelongsToTenant(db, auth.tenantId, effectiveBranchId);
   }
 
+  const normalizedCourierId =
+    input.courierId === undefined ? undefined : input.courierId?.trim() || null;
+  if (typeof normalizedCourierId === 'string') {
+    const courierRow = await db.first<{ id: string; branch_id: string }>(
+      `SELECT id, branch_id FROM couriers
+       WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+      [normalizedCourierId, auth.tenantId],
+    );
+    if (!courierRow || (scopedBranchId !== null && courierRow.branch_id !== scopedBranchId)) {
+      throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your company.');
+    }
+    const existingLink = await db.first<{ user_id: string }>(
+      `SELECT user_id FROM courier_user_links WHERE tenant_id = ? AND courier_id = ? AND user_id != ?`,
+      [auth.tenantId, normalizedCourierId, targetUserId],
+    );
+    if (existingLink) {
+      throw new AppError(
+        409,
+        'COURIER_ALREADY_LINKED',
+        'This courier is already linked to another user account.',
+      );
+    }
+  }
+
   // Ensure monotonic timestamp so follow-up statements gated on `updated_at = now`
   // execute strictly when this UPDATE actually modified the row (even within the same ms).
   const prevUpdatedMs = Date.parse(existing.updated_at || '');
@@ -1145,6 +1338,35 @@ export async function updateTenantUser(
         now,
         ...updatedRowGuardParams,
       ],
+    });
+  }
+
+  if (normalizedCourierId !== undefined) {
+    statements.push({
+      sql: `DELETE FROM courier_user_links WHERE tenant_id = ? AND user_id = ? AND ${updatedRowGuard}`,
+      params: [auth.tenantId, targetUserId, ...updatedRowGuardParams],
+    });
+    if (typeof normalizedCourierId === 'string') {
+      statements.push({
+        sql: `INSERT INTO courier_user_links (tenant_id, user_id, courier_id, created_at)
+              SELECT ?, ?, ?, ?
+              WHERE ${updatedRowGuard}
+                AND EXISTS (SELECT 1 FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL)`,
+        params: [
+          auth.tenantId,
+          targetUserId,
+          normalizedCourierId,
+          now,
+          ...updatedRowGuardParams,
+          normalizedCourierId,
+          auth.tenantId,
+        ],
+      });
+    }
+  } else if (input.roleCode && input.roleCode !== 'courier') {
+    statements.push({
+      sql: `DELETE FROM courier_user_links WHERE tenant_id = ? AND user_id = ? AND ${updatedRowGuard}`,
+      params: [auth.tenantId, targetUserId, ...updatedRowGuardParams],
     });
   }
 
@@ -1332,20 +1554,36 @@ export async function listCouriers(
     params,
   );
 
-  return rows.map((row) => ({
-    id: row.id,
-    branchId: row.branch_id,
-    branchNameAr: row.branch_name_ar,
-    code: row.code,
-    fullName: row.full_name,
-    phone: row.phone,
-    nationalId: row.national_id,
-    vehicleType: row.vehicle_type,
-    vehiclePlate: row.vehicle_plate,
-    status: row.status,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  }));
+  const userLinks = await db
+    .all<{ courier_id: string; user_id: string; email: string }>(
+      `SELECT l.courier_id, l.user_id, u.email
+       FROM courier_user_links l
+       INNER JOIN users u ON u.id = l.user_id AND u.tenant_id = l.tenant_id
+       WHERE l.tenant_id = ?`,
+      [auth.tenantId],
+    )
+    .catch(() => []);
+  const userLinkMap = new Map(userLinks.map((l) => [l.courier_id, l]));
+
+  return rows.map((row) => {
+    const link = userLinkMap.get(row.id);
+    return {
+      id: row.id,
+      branchId: row.branch_id,
+      branchNameAr: row.branch_name_ar,
+      linkedUserId: link?.user_id ?? null,
+      linkedUserEmail: link?.email ?? null,
+      code: row.code,
+      fullName: row.full_name,
+      phone: row.phone,
+      nationalId: row.national_id,
+      vehicleType: row.vehicle_type,
+      vehiclePlate: row.vehicle_plate,
+      status: row.status,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  });
 }
 
 export async function createCourier(

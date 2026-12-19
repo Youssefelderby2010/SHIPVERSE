@@ -16,6 +16,7 @@ import { t } from '../i18n.ts';
 import { AppIcon } from '../icons.tsx';
 import { AppShell, type NavGroup } from './AppShell.tsx';
 import { ActivityFeed, DistributionChart } from './DataCharts.tsx';
+import { PasswordChangeModal } from './PasswordChangeModal.tsx';
 import {
   AlertBanner,
   dangerBtnClass,
@@ -105,10 +106,12 @@ export function PlatformConsole({
     maxBranches: 5,
     maxUsers: 20,
     maxCouriers: 50,
+    endsAt: '',
     notes: '',
   });
 
   const [suspendTarget, setSuspendTarget] = useState<TenantSummaryDTO | null>(null);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
 
   const canWriteTenants = user.permissions.includes('platform.tenants.write');
   const canReview = user.permissions.includes('platform.requests.review');
@@ -405,7 +408,16 @@ export function PlatformConsole({
     try {
       await apiRequest(`/api/platform/subscriptions/${subTarget.tenantId}`, {
         method: 'PATCH',
-        body: { ...subDraft, notes: subDraft.notes || null },
+        body: {
+          planCode: subDraft.planCode,
+          status: subDraft.status,
+          billingCycle: subDraft.billingCycle,
+          maxBranches: subDraft.maxBranches,
+          maxUsers: subDraft.maxUsers,
+          maxCouriers: subDraft.maxCouriers,
+          endsAt: subDraft.endsAt ? new Date(subDraft.endsAt).toISOString() : null,
+          notes: subDraft.notes || null,
+        },
       });
       setSubTarget(null);
       setNotice(t(locale, 'subscriptionSaved'));
@@ -427,6 +439,18 @@ export function PlatformConsole({
       activeNav={activeNav}
       onSelectNav={handleSelectNav}
       onSignOut={onSignOut}
+      headerActions={
+        <button
+          type="button"
+          onClick={() => setPasswordModalOpen(true)}
+          title={t(locale, 'changePassword')}
+          aria-label={t(locale, 'changePassword')}
+          className="inline-flex items-center justify-center gap-1.5 w-10 h-10 md:w-auto sm:h-9 px-0 md:px-2.5 text-xs font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl sm:rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer shadow-[var(--sv-shadow-xs)]"
+        >
+          <AppIcon name="lock" variant="header" />
+          <span className="hidden md:inline">{t(locale, 'changePassword')}</span>
+        </button>
+      }
     >
       <div className="space-y-6">
         {/* Welcome / Page header */}
@@ -449,13 +473,21 @@ export function PlatformConsole({
                 : t(locale, 'realDataNotice')}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button type="button" onClick={() => void loadData()} className={secondaryBtnClass}>
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadData()}
+              className={`${secondaryBtnClass} flex-1 sm:flex-none`}
+            >
               <AppIcon name="refresh" variant="action" />
               <span>{t(locale, 'refresh')}</span>
             </button>
             {canWriteTenants && (activeNav === 'overview' || activeNav === 'companies') ? (
-              <button type="button" onClick={() => setCreateOpen(true)} className={primaryBtnClass}>
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className={`${primaryBtnClass} flex-1 sm:flex-none`}
+              >
                 <AppIcon name="add" variant="action" />
                 <span>{t(locale, 'createCompany')}</span>
               </button>
@@ -509,7 +541,7 @@ export function PlatformConsole({
             </div>
 
             {/* Secondary Fleet / Governance KPI Row */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
               <KpiCard
                 label={t(locale, 'totalBranches')}
                 value={overview?.totalBranches ?? 0}
@@ -526,10 +558,17 @@ export function PlatformConsole({
                 icon="couriers"
               />
               <KpiCard
-                label={t(locale, 'auditRecords')}
-                value={overview?.recentAuditCount ?? 0}
-                icon="audit"
+                label={t(locale, 'totalShipments')}
+                value={overview?.totalShipments ?? 0}
+                icon="shipments"
               />
+              <div className="col-span-2 lg:col-span-1">
+                <KpiCard
+                  label={t(locale, 'auditRecords')}
+                  value={overview?.recentAuditCount ?? 0}
+                  icon="audit"
+                />
+              </div>
             </div>
 
             {/* Analytics Row (Real Data Only) */}
@@ -636,71 +675,155 @@ export function PlatformConsole({
                   description={t(locale, 'tryAdjustingFilters')}
                 />
               ) : (
-                <div className={tableCardClass}>
-                  <table className="w-full text-sm text-start">
-                    <thead className={tableHeadClass}>
-                      <tr>
-                        <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'status')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'navBranches')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'navUsers')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'navCouriers')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'planLabel')}</th>
-                        <th className="px-4 py-3 text-end">{t(locale, 'actions')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className={tableBodyClass}>
-                      {filteredTenants.map((tenant) => (
-                        <tr key={tenant.id} className={tableRowClass}>
-                          <td className="px-4 py-3.5">
-                            <div className="font-medium text-[var(--sv-text)]">
+                <>
+                  <div className="md:hidden space-y-3">
+                    {filteredTenants.map((tenant) => (
+                      <div
+                        key={tenant.id}
+                        className="rounded-2xl border border-[var(--sv-border)] bg-[var(--sv-surface)] p-4 space-y-3 shadow-[var(--sv-shadow-xs)]"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-[var(--sv-text)] truncate">
                               {locale === 'ar' ? tenant.nameAr : tenant.nameEn || tenant.nameAr}
                             </div>
-                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
-                              {tenant.slug} · {tenant.email}
+                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5 truncate">
+                              {tenant.slug}
                             </div>
-                          </td>
-                          <td className="px-4 py-3.5">
+                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono truncate">
+                              {tenant.email}
+                            </div>
+                          </div>
+                          <div className="shrink-0">
                             <StatusText status={tenant.status} locale={locale} />
-                          </td>
-                          <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
-                            {tenant.branchCount}
-                          </td>
-                          <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
-                            {tenant.userCount}
-                          </td>
-                          <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
-                            {tenant.courierCount}
-                          </td>
-                          <td className="px-4 py-3.5 text-xs font-medium text-[var(--sv-text-muted)]">
-                            {tenant.subscription?.planCode ?? '—'}
-                          </td>
-                          <td className="px-4 py-3.5 text-end">
-                            <div className="inline-flex items-center gap-1">
-                              {canWriteTenants ? (
-                                tenant.status === 'active' ? (
-                                  <IconButton
-                                    icon="suspend"
-                                    label={t(locale, 'suspendCompany')}
-                                    tone="danger"
-                                    onClick={() => setSuspendTarget(tenant)}
-                                  />
-                                ) : (
-                                  <IconButton
-                                    icon="activate"
-                                    label={t(locale, 'activateCompany')}
-                                    tone="accent"
-                                    onClick={() => void handleToggleTenantStatus(tenant, 'active')}
-                                  />
-                                )
-                              ) : null}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-[var(--sv-border-subtle)] text-center">
+                          <div className="rounded-xl bg-[var(--sv-surface-subtle)] py-2 px-1">
+                            <div className="text-[11px] text-[var(--sv-text-subtle)]">
+                              {t(locale, 'navBranches')}
                             </div>
-                          </td>
+                            <div className="text-sm font-semibold tabular-nums text-[var(--sv-text)]">
+                              {tenant.branchCount}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[var(--sv-surface-subtle)] py-2 px-1">
+                            <div className="text-[11px] text-[var(--sv-text-subtle)]">
+                              {t(locale, 'navUsers')}
+                            </div>
+                            <div className="text-sm font-semibold tabular-nums text-[var(--sv-text)]">
+                              {tenant.userCount}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[var(--sv-surface-subtle)] py-2 px-1">
+                            <div className="text-[11px] text-[var(--sv-text-subtle)]">
+                              {t(locale, 'navCouriers')}
+                            </div>
+                            <div className="text-sm font-semibold tabular-nums text-[var(--sv-text)]">
+                              {tenant.courierCount}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="text-xs font-medium text-[var(--sv-text-muted)]">
+                            {t(locale, 'planLabel')}: {tenant.subscription?.planCode ?? '—'}
+                          </span>
+                          {canWriteTenants ? (
+                            tenant.status === 'active' ? (
+                              <button
+                                type="button"
+                                onClick={() => setSuspendTarget(tenant)}
+                                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 text-xs font-medium text-[var(--sv-danger-text)] bg-[var(--sv-danger-soft)] border border-[var(--sv-danger-soft-border)] rounded-xl active:scale-[0.98] transition-all cursor-pointer"
+                              >
+                                <AppIcon name="suspend" variant="inline" />
+                                <span>{t(locale, 'suspendCompany')}</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleTenantStatus(tenant, 'active')}
+                                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 text-xs font-medium text-[var(--sv-accent-text)] bg-[var(--sv-nav-active-bg)] border border-[var(--sv-nav-active-border)] rounded-xl active:scale-[0.98] transition-all cursor-pointer"
+                              >
+                                <AppIcon name="activate" variant="inline" />
+                                <span>{t(locale, 'activateCompany')}</span>
+                              </button>
+                            )
+                          ) : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className={`hidden md:block ${tableCardClass}`}>
+                    <table className="w-full text-sm text-start">
+                      <thead className={tableHeadClass}>
+                        <tr>
+                          <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'status')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'navBranches')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'navUsers')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'navCouriers')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'planLabel')}</th>
+                          <th className="px-4 py-3 text-end">{t(locale, 'actions')}</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className={tableBodyClass}>
+                        {filteredTenants.map((tenant) => (
+                          <tr key={tenant.id} className={tableRowClass}>
+                            <td className="px-4 py-3.5">
+                              <div className="font-medium text-[var(--sv-text)]">
+                                {locale === 'ar' ? tenant.nameAr : tenant.nameEn || tenant.nameAr}
+                              </div>
+                              <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
+                                {tenant.slug} · {tenant.email}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <StatusText status={tenant.status} locale={locale} />
+                            </td>
+                            <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
+                              {tenant.branchCount}
+                            </td>
+                            <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
+                              {tenant.userCount}
+                            </td>
+                            <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
+                              {tenant.courierCount}
+                            </td>
+                            <td className="px-4 py-3.5 text-xs font-medium text-[var(--sv-text-muted)]">
+                              {tenant.subscription?.planCode ?? '—'}
+                            </td>
+                            <td className="px-4 py-3.5 text-end">
+                              <div className="inline-flex items-center gap-1">
+                                {canWriteTenants ? (
+                                  tenant.status === 'active' ? (
+                                    <IconButton
+                                      icon="suspend"
+                                      label={t(locale, 'suspendCompany')}
+                                      tone="danger"
+                                      onClick={() => setSuspendTarget(tenant)}
+                                    />
+                                  ) : (
+                                    <IconButton
+                                      icon="activate"
+                                      label={t(locale, 'activateCompany')}
+                                      tone="accent"
+                                      onClick={() =>
+                                        void handleToggleTenantStatus(tenant, 'active')
+                                      }
+                                    />
+                                  )
+                                ) : null}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
           )
@@ -744,75 +867,149 @@ export function PlatformConsole({
                   description={t(locale, 'tryAdjustingFilters')}
                 />
               ) : (
-                <div className={tableCardClass}>
-                  <table className="w-full text-sm text-start">
-                    <thead className={tableHeadClass}>
-                      <tr>
-                        <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'adminNameLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'cityLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'status')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'timestampLabel')}</th>
-                        <th className="px-4 py-3 text-end">{t(locale, 'actions')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className={tableBodyClass}>
-                      {filteredRequests.map((req) => (
-                        <tr key={req.id} className={tableRowClass}>
-                          <td className="px-4 py-3.5">
-                            <div className="font-medium text-[var(--sv-text)]">
+                <>
+                  <div className="md:hidden space-y-3">
+                    {filteredRequests.map((req) => (
+                      <div
+                        key={req.id}
+                        className="rounded-2xl border border-[var(--sv-border)] bg-[var(--sv-surface)] p-4 space-y-3 shadow-[var(--sv-shadow-xs)]"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-[var(--sv-text)] truncate">
                               {req.companyNameAr}
                             </div>
-                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
+                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5 truncate">
                               {req.slug}
                             </div>
-                          </td>
-                          <td className="px-4 py-3.5">
-                            <div className="text-[var(--sv-text)]">{req.adminName}</div>
-                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
-                              {req.adminEmail}
-                            </div>
-                          </td>
-                          <td className="px-4 py-3.5 text-[var(--sv-text-secondary)]">
-                            {req.city} · {req.countryCode}
-                          </td>
-                          <td className="px-4 py-3.5">
+                          </div>
+                          <div className="shrink-0">
                             <StatusText status={req.status} locale={locale} />
-                          </td>
-                          <td className="px-4 py-3.5 text-xs text-[var(--sv-text-subtle)] tabular-nums whitespace-nowrap">
-                            {formatDateTime(req.createdAt, locale)}
-                          </td>
-                          <td className="px-4 py-3.5 text-end">
-                            {canReview && req.status === 'pending_review' ? (
-                              <div className="inline-flex items-center gap-1">
-                                <IconButton
-                                  icon="approve"
-                                  label={t(locale, 'approve')}
-                                  tone="accent"
-                                  onClick={() => {
-                                    setReviewTarget(req);
-                                    setReviewDecision('approve');
-                                  }}
-                                />
-                                <IconButton
-                                  icon="reject"
-                                  label={t(locale, 'reject')}
-                                  tone="danger"
-                                  onClick={() => {
-                                    setReviewTarget(req);
-                                    setReviewDecision('reject');
-                                  }}
-                                />
-                              </div>
-                            ) : (
-                              <span className="text-xs text-[var(--sv-text-subtle)]">—</span>
-                            )}
-                          </td>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1 pt-2.5 border-t border-[var(--sv-border-subtle)] text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--sv-text-subtle)]">
+                              {t(locale, 'adminNameLabel')}
+                            </span>
+                            <span className="font-medium text-[var(--sv-text)] truncate">
+                              {req.adminName}
+                            </span>
+                          </div>
+                          <div className="text-[var(--sv-text-subtle)] font-mono truncate">
+                            {req.adminEmail}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[var(--sv-text-secondary)]">
+                              {req.city} · {req.countryCode}
+                            </span>
+                            <span className="text-[var(--sv-text-subtle)] tabular-nums">
+                              {formatDateTime(req.createdAt, locale)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {canReview && req.status === 'pending_review' ? (
+                          <div className="grid grid-cols-2 gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReviewTarget(req);
+                                setReviewDecision('approve');
+                              }}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 text-xs font-medium text-[var(--sv-accent-text)] bg-[var(--sv-nav-active-bg)] border border-[var(--sv-nav-active-border)] rounded-xl active:scale-[0.98] transition-all cursor-pointer"
+                            >
+                              <AppIcon name="approve" variant="inline" />
+                              <span>{t(locale, 'approve')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReviewTarget(req);
+                                setReviewDecision('reject');
+                              }}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 text-xs font-medium text-[var(--sv-danger-text)] bg-[var(--sv-danger-soft)] border border-[var(--sv-danger-soft-border)] rounded-xl active:scale-[0.98] transition-all cursor-pointer"
+                            >
+                              <AppIcon name="reject" variant="inline" />
+                              <span>{t(locale, 'reject')}</span>
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className={`hidden md:block ${tableCardClass}`}>
+                    <table className="w-full text-sm text-start">
+                      <thead className={tableHeadClass}>
+                        <tr>
+                          <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'adminNameLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'cityLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'status')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'timestampLabel')}</th>
+                          <th className="px-4 py-3 text-end">{t(locale, 'actions')}</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className={tableBodyClass}>
+                        {filteredRequests.map((req) => (
+                          <tr key={req.id} className={tableRowClass}>
+                            <td className="px-4 py-3.5">
+                              <div className="font-medium text-[var(--sv-text)]">
+                                {req.companyNameAr}
+                              </div>
+                              <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
+                                {req.slug}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <div className="text-[var(--sv-text)]">{req.adminName}</div>
+                              <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
+                                {req.adminEmail}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5 text-[var(--sv-text-secondary)]">
+                              {req.city} · {req.countryCode}
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <StatusText status={req.status} locale={locale} />
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-[var(--sv-text-subtle)] tabular-nums whitespace-nowrap">
+                              {formatDateTime(req.createdAt, locale)}
+                            </td>
+                            <td className="px-4 py-3.5 text-end">
+                              {canReview && req.status === 'pending_review' ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <IconButton
+                                    icon="approve"
+                                    label={t(locale, 'approve')}
+                                    tone="accent"
+                                    onClick={() => {
+                                      setReviewTarget(req);
+                                      setReviewDecision('approve');
+                                    }}
+                                  />
+                                  <IconButton
+                                    icon="reject"
+                                    label={t(locale, 'reject')}
+                                    tone="danger"
+                                    onClick={() => {
+                                      setReviewTarget(req);
+                                      setReviewDecision('reject');
+                                    }}
+                                  />
+                                </div>
+                              ) : (
+                                <span className="text-xs text-[var(--sv-text-subtle)]">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
           )
@@ -872,71 +1069,174 @@ export function PlatformConsole({
                   description={t(locale, 'tryAdjustingFilters')}
                 />
               ) : (
-                <div className={tableCardClass}>
-                  <table className="w-full text-sm text-start">
-                    <thead className={tableHeadClass}>
-                      <tr>
-                        <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'planLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'status')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'maxBranchesLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'maxUsersLabel')}</th>
-                        <th className="px-4 py-3 text-start">{t(locale, 'maxCouriersLabel')}</th>
-                        <th className="px-4 py-3 text-end">{t(locale, 'actions')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className={tableBodyClass}>
-                      {filteredSubscriptions.map((sub) => (
-                        <tr key={sub.id} className={tableRowClass}>
-                          <td className="px-4 py-3.5">
-                            <div className="font-medium text-[var(--sv-text)]">
+                <>
+                  <div className="md:hidden space-y-3">
+                    {filteredSubscriptions.map((sub) => (
+                      <div
+                        key={sub.id}
+                        className="rounded-2xl border border-[var(--sv-border)] bg-[var(--sv-surface)] p-4 space-y-3 shadow-[var(--sv-shadow-xs)]"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-[var(--sv-text)] truncate">
                               {sub.tenantNameAr}
                             </div>
-                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
+                            <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5 truncate">
                               {sub.tenantSlug}
                             </div>
-                          </td>
-                          <td className="px-4 py-3.5 text-[var(--sv-text-secondary)]">
-                            {sub.planCode} · {sub.billingCycle}
-                          </td>
-                          <td className="px-4 py-3.5">
+                          </div>
+                          <div className="shrink-0 text-end">
                             <StatusText status={sub.status} locale={locale} />
-                          </td>
-                          <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
-                            {sub.maxBranches}
-                          </td>
-                          <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
-                            {sub.maxUsers}
-                          </td>
-                          <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
-                            {sub.maxCouriers}
-                          </td>
-                          <td className="px-4 py-3.5 text-end">
-                            {canWriteSubs ? (
-                              <IconButton
-                                icon="edit"
-                                label={t(locale, 'editSubscription')}
-                                tone="accent"
-                                onClick={() => {
-                                  setSubTarget(sub);
-                                  setSubDraft({
-                                    planCode: sub.planCode,
-                                    status: sub.status,
-                                    billingCycle: sub.billingCycle,
-                                    maxBranches: sub.maxBranches,
-                                    maxUsers: sub.maxUsers,
-                                    maxCouriers: sub.maxCouriers,
-                                    notes: sub.notes ?? '',
-                                  });
-                                }}
-                              />
+                            {sub.isExpired ? (
+                              <div className="text-[11px] font-medium text-[var(--sv-danger-text)] mt-0.5">
+                                {t(locale, 'subscriptionExpired')}
+                              </div>
                             ) : null}
-                          </td>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-xs text-[var(--sv-text-secondary)]">
+                          <span className="font-medium">
+                            {sub.planCode} · {sub.billingCycle}
+                          </span>
+                          {sub.endsAt && !sub.isExpired ? (
+                            <span className="text-[var(--sv-text-subtle)] tabular-nums">
+                              {formatDateTime(sub.endsAt, locale)}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-[var(--sv-border-subtle)] text-center">
+                          <div className="rounded-xl bg-[var(--sv-surface-subtle)] py-2 px-1">
+                            <div className="text-[11px] text-[var(--sv-text-subtle)]">
+                              {t(locale, 'navBranches')}
+                            </div>
+                            <div className="text-sm font-semibold tabular-nums text-[var(--sv-text)]">
+                              {sub.maxBranches}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[var(--sv-surface-subtle)] py-2 px-1">
+                            <div className="text-[11px] text-[var(--sv-text-subtle)]">
+                              {t(locale, 'navUsers')}
+                            </div>
+                            <div className="text-sm font-semibold tabular-nums text-[var(--sv-text)]">
+                              {sub.maxUsers}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[var(--sv-surface-subtle)] py-2 px-1">
+                            <div className="text-[11px] text-[var(--sv-text-subtle)]">
+                              {t(locale, 'navCouriers')}
+                            </div>
+                            <div className="text-sm font-semibold tabular-nums text-[var(--sv-text)]">
+                              {sub.maxCouriers}
+                            </div>
+                          </div>
+                        </div>
+
+                        {canWriteSubs ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSubTarget(sub);
+                              setSubDraft({
+                                planCode: sub.planCode,
+                                status: sub.status,
+                                billingCycle: sub.billingCycle,
+                                maxBranches: sub.maxBranches,
+                                maxUsers: sub.maxUsers,
+                                maxCouriers: sub.maxCouriers,
+                                endsAt: sub.endsAt ? sub.endsAt.slice(0, 10) : '',
+                                notes: sub.notes ?? '',
+                              });
+                            }}
+                            className={`${secondaryBtnClass} w-full`}
+                          >
+                            <AppIcon name="edit" variant="action" />
+                            <span>{t(locale, 'editSubscription')}</span>
+                          </button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className={`hidden md:block ${tableCardClass}`}>
+                    <table className="w-full text-sm text-start">
+                      <thead className={tableHeadClass}>
+                        <tr>
+                          <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'planLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'status')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'maxBranchesLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'maxUsersLabel')}</th>
+                          <th className="px-4 py-3 text-start">{t(locale, 'maxCouriersLabel')}</th>
+                          <th className="px-4 py-3 text-end">{t(locale, 'actions')}</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className={tableBodyClass}>
+                        {filteredSubscriptions.map((sub) => (
+                          <tr key={sub.id} className={tableRowClass}>
+                            <td className="px-4 py-3.5">
+                              <div className="font-medium text-[var(--sv-text)]">
+                                {sub.tenantNameAr}
+                              </div>
+                              <div className="text-xs text-[var(--sv-text-subtle)] font-mono mt-0.5">
+                                {sub.tenantSlug}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5 text-[var(--sv-text-secondary)]">
+                              {sub.planCode} · {sub.billingCycle}
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <div className="flex flex-col gap-0.5">
+                                <StatusText status={sub.status} locale={locale} />
+                                {sub.isExpired ? (
+                                  <span className="text-[11px] font-medium text-[var(--sv-danger-text)]">
+                                    {t(locale, 'subscriptionExpired')}
+                                  </span>
+                                ) : sub.endsAt ? (
+                                  <span className="text-[11px] text-[var(--sv-text-subtle)] tabular-nums">
+                                    {formatDateTime(sub.endsAt, locale)}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
+                              {sub.maxBranches}
+                            </td>
+                            <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
+                              {sub.maxUsers}
+                            </td>
+                            <td className="px-4 py-3.5 tabular-nums text-[var(--sv-text-secondary)]">
+                              {sub.maxCouriers}
+                            </td>
+                            <td className="px-4 py-3.5 text-end">
+                              {canWriteSubs ? (
+                                <IconButton
+                                  icon="edit"
+                                  label={t(locale, 'editSubscription')}
+                                  tone="accent"
+                                  onClick={() => {
+                                    setSubTarget(sub);
+                                    setSubDraft({
+                                      planCode: sub.planCode,
+                                      status: sub.status,
+                                      billingCycle: sub.billingCycle,
+                                      maxBranches: sub.maxBranches,
+                                      maxUsers: sub.maxUsers,
+                                      maxCouriers: sub.maxCouriers,
+                                      endsAt: sub.endsAt ? sub.endsAt.slice(0, 10) : '',
+                                      notes: sub.notes ?? '',
+                                    });
+                                  }}
+                                />
+                              ) : null}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
           )
@@ -979,40 +1279,73 @@ export function PlatformConsole({
                 description={t(locale, 'tryAdjustingFilters')}
               />
             ) : (
-              <div className={tableCardClass}>
-                <table className="w-full text-sm text-start">
-                  <thead className={tableHeadClass}>
-                    <tr>
-                      <th className="px-4 py-3 text-start">{t(locale, 'timestampLabel')}</th>
-                      <th className="px-4 py-3 text-start">{t(locale, 'actorLabel')}</th>
-                      <th className="px-4 py-3 text-start">{t(locale, 'actionLabel')}</th>
-                      <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
-                      <th className="px-4 py-3 text-start">{t(locale, 'outcomeLabel')}</th>
-                    </tr>
-                  </thead>
-                  <tbody className={tableBodyClass}>
-                    {filteredLogs.map((log) => (
-                      <tr key={log.id} className={tableRowClass}>
-                        <td className="px-4 py-3.5 text-xs text-[var(--sv-text-subtle)] tabular-nums whitespace-nowrap">
-                          {formatDateTime(log.createdAt, locale)}
-                        </td>
-                        <td className="px-4 py-3.5 text-xs text-[var(--sv-text-secondary)] font-mono">
-                          {log.actorEmail ?? log.actorType}
-                        </td>
-                        <td className="px-4 py-3.5 text-xs font-mono text-[var(--sv-text)]">
+              <>
+                <div className="md:hidden space-y-2.5">
+                  {filteredLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="rounded-2xl border border-[var(--sv-border)] bg-[var(--sv-surface)] p-3.5 space-y-2 shadow-[var(--sv-shadow-xs)]"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-xs font-mono font-semibold text-[var(--sv-text)] break-all">
                           {log.action}
-                        </td>
-                        <td className="px-4 py-3.5 text-xs text-[var(--sv-text-muted)]">
-                          {log.tenantNameAr ?? '—'}
-                        </td>
-                        <td className="px-4 py-3.5">
+                        </div>
+                        <div className="shrink-0">
                           <StatusText status={log.outcome} locale={locale} />
-                        </td>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-[var(--sv-text-subtle)]">
+                        <span className="font-mono truncate max-w-full">
+                          {log.actorEmail ?? log.actorType}
+                        </span>
+                        <span className="tabular-nums whitespace-nowrap">
+                          {formatDateTime(log.createdAt, locale)}
+                        </span>
+                      </div>
+                      {log.tenantNameAr ? (
+                        <div className="text-xs text-[var(--sv-text-muted)] pt-1.5 border-t border-[var(--sv-border-subtle)]">
+                          {log.tenantNameAr}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+
+                <div className={`hidden md:block ${tableCardClass}`}>
+                  <table className="w-full text-sm text-start">
+                    <thead className={tableHeadClass}>
+                      <tr>
+                        <th className="px-4 py-3 text-start">{t(locale, 'timestampLabel')}</th>
+                        <th className="px-4 py-3 text-start">{t(locale, 'actorLabel')}</th>
+                        <th className="px-4 py-3 text-start">{t(locale, 'actionLabel')}</th>
+                        <th className="px-4 py-3 text-start">{t(locale, 'companyLabel')}</th>
+                        <th className="px-4 py-3 text-start">{t(locale, 'outcomeLabel')}</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className={tableBodyClass}>
+                      {filteredLogs.map((log) => (
+                        <tr key={log.id} className={tableRowClass}>
+                          <td className="px-4 py-3.5 text-xs text-[var(--sv-text-subtle)] tabular-nums whitespace-nowrap">
+                            {formatDateTime(log.createdAt, locale)}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs text-[var(--sv-text-secondary)] font-mono">
+                            {log.actorEmail ?? log.actorType}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs font-mono text-[var(--sv-text)]">
+                            {log.action}
+                          </td>
+                          <td className="px-4 py-3.5 text-xs text-[var(--sv-text-muted)]">
+                            {log.tenantNameAr ?? '—'}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <StatusText status={log.outcome} locale={locale} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
         )}
@@ -1187,7 +1520,7 @@ export function PlatformConsole({
               <p className="text-xs text-[var(--sv-text-subtle)]">
                 {t(locale, 'approveModalDesc')}
               </p>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <FormField label={t(locale, 'planLabel')}>
                   <select
                     className={inputClass}
@@ -1282,7 +1615,7 @@ export function PlatformConsole({
         closeLabel={t(locale, 'close')}
       >
         <form onSubmit={handleUpdateSub} className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <FormField label={t(locale, 'planLabel')}>
               <select
                 className={inputClass}
@@ -1339,6 +1672,50 @@ export function PlatformConsole({
                 onChange={(e) => setSubDraft({ ...subDraft, maxCouriers: Number(e.target.value) })}
               />
             </FormField>
+            <FormField label={t(locale, 'endsAtLabel')}>
+              <input
+                type="date"
+                className={`${inputClass} tabular-nums`}
+                dir="ltr"
+                value={subDraft.endsAt}
+                onChange={(e) => setSubDraft({ ...subDraft, endsAt: e.target.value })}
+              />
+            </FormField>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {[
+              {
+                label: locale === 'ar' ? '+30 يوم تجريبي' : '+30d Trial',
+                days: 30,
+                status: 'trial' as const,
+              },
+              {
+                label: locale === 'ar' ? '+30 يوم نشط' : '+30d Active',
+                days: 30,
+                status: 'active' as const,
+              },
+              {
+                label: locale === 'ar' ? '+سنة نشط' : '+1y Active',
+                days: 365,
+                status: 'active' as const,
+              },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--sv-border)] bg-[var(--sv-surface-subtle)] text-[var(--sv-text-secondary)] hover:text-[var(--sv-text)] hover:border-[var(--sv-border-strong)] cursor-pointer"
+                onClick={() => {
+                  const target = new Date(Date.now() + preset.days * 86_400_000);
+                  setSubDraft({
+                    ...subDraft,
+                    status: preset.status,
+                    endsAt: target.toISOString().slice(0, 10),
+                  });
+                }}
+              >
+                {preset.label}
+              </button>
+            ))}
           </div>
           <FormField label={t(locale, 'notesLabel')}>
             <textarea
@@ -1389,6 +1766,16 @@ export function PlatformConsole({
           </div>
         </div>
       </Modal>
+      <PasswordChangeModal
+        open={passwordModalOpen}
+        locale={locale}
+        onClose={() => setPasswordModalOpen(false)}
+        onSuccess={() =>
+          setNotice(
+            locale === 'ar' ? 'تم تحديث كلمة المرور بنجاح.' : 'Password updated successfully.',
+          )
+        }
+      />
     </AppShell>
   );
 }

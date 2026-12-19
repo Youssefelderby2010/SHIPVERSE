@@ -3,6 +3,7 @@ import { AppError, isConstraintError } from '../errors.ts';
 import { generateId, hashPassword } from '../security/crypto.ts';
 import { buildAuditStatement, writeAuditLog } from './audit.ts';
 import { assertPermission, type PlatformAuthContext, type RequestMeta } from './auth.ts';
+import { buildNotificationStatement } from './notifications.ts';
 import type {
   AuditLogDTO,
   BillingCycle,
@@ -126,7 +127,7 @@ export async function getPlatformOverview(
 ): Promise<PlatformOverview> {
   assertPermission(auth, 'platform.tenants.read');
 
-  const [tenants, requests, branches, users, couriers, audits] = await Promise.all([
+  const [tenants, requests, branches, users, couriers, shipments, audits] = await Promise.all([
     db.first<{ total: number; active: number; suspended: number }>(
       `SELECT
          COUNT(*) AS total,
@@ -140,6 +141,9 @@ export async function getPlatformOverview(
     db.first<{ count: number }>(`SELECT COUNT(*) AS count FROM branches WHERE deleted_at IS NULL`),
     db.first<{ count: number }>(`SELECT COUNT(*) AS count FROM users WHERE deleted_at IS NULL`),
     db.first<{ count: number }>(`SELECT COUNT(*) AS count FROM couriers WHERE deleted_at IS NULL`),
+    db
+      .first<{ count: number }>(`SELECT COUNT(*) AS count FROM shipments WHERE deleted_at IS NULL`)
+      .catch(() => ({ count: 0 })),
     db.first<{ count: number }>(`SELECT COUNT(*) AS count FROM audit_logs`),
   ]);
 
@@ -151,6 +155,7 @@ export async function getPlatformOverview(
     totalBranches: Number(branches?.count ?? 0),
     totalUsers: Number(users?.count ?? 0),
     totalCouriers: Number(couriers?.count ?? 0),
+    totalShipments: Number(shipments?.count ?? 0),
     recentAuditCount: Number(audits?.count ?? 0),
   };
 }
@@ -247,6 +252,7 @@ export async function listTenants(
           maxCouriers: Number(row.max_couriers ?? 50),
           startsAt: row.starts_at ?? row.created_at,
           endsAt: row.ends_at,
+          isExpired: Boolean(row.ends_at && Date.parse(row.ends_at) <= Date.now()),
           notes: row.sub_notes,
           updatedAt: row.sub_updated_at ?? row.updated_at,
         }
@@ -277,6 +283,8 @@ export async function createTenantDirect(
     maxBranches: number;
     maxUsers: number;
     maxCouriers: number;
+    initialStatus?: 'trial' | 'active';
+    endsAt?: string | null;
   },
   meta: RequestMeta,
 ): Promise<{ tenantId: string; branchId: string; adminUserId: string }> {
@@ -321,17 +329,19 @@ export async function createTenantDirect(
       {
         sql: `INSERT INTO tenant_subscriptions (
           id, tenant_id, plan_code, status, billing_cycle,
-          max_branches, max_users, max_couriers, starts_at, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          max_branches, max_users, max_couriers, starts_at, ends_at, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           subId,
           tenantId,
           input.planCode,
+          input.initialStatus ?? 'active',
           input.billingCycle,
           input.maxBranches,
           input.maxUsers,
           input.maxCouriers,
           now,
+          input.endsAt ?? null,
           auth.userId,
           now,
           now,
@@ -741,6 +751,7 @@ export async function listSubscriptions(
     maxCouriers: Number(row.max_couriers),
     startsAt: row.starts_at,
     endsAt: row.ends_at,
+    isExpired: Boolean(row.ends_at && Date.parse(row.ends_at) <= Date.now()),
     notes: row.notes,
     updatedAt: row.updated_at,
   }));
@@ -773,7 +784,7 @@ export async function updateSubscription(
   }
 
   const now = new Date().toISOString();
-  await db.batch([
+  const statements: Array<{ sql: string; params: ReadonlyArray<string | number | null> }> = [
     {
       sql: `UPDATE tenant_subscriptions
             SET plan_code = ?, status = ?, billing_cycle = ?,
@@ -806,13 +817,37 @@ export async function updateSubscription(
       metadata: {
         planCode: input.planCode,
         status: input.status,
+        endsAt: input.endsAt ?? null,
         maxBranches: input.maxBranches,
         maxUsers: input.maxUsers,
         maxCouriers: input.maxCouriers,
       },
       ipAddress: meta.ipAddress,
     }),
-  ]);
+  ];
+
+  // Revoke active tenant sessions immediately if subscription is suspended/cancelled
+  if (input.status === 'suspended' || input.status === 'cancelled') {
+    statements.push({
+      sql: `UPDATE sessions SET revoked_at = ? WHERE tenant_id = ? AND revoked_at IS NULL`,
+      params: [now, tenantId],
+    });
+  } else {
+    statements.push(
+      buildNotificationStatement({
+        tenantId,
+        type: 'subscription_updated',
+        titleAr: 'تم تحديث اشتراك الشركة',
+        titleEn: 'Subscription updated',
+        bodyAr: `الخطة: ${input.planCode} · الحالة: ${input.status}`,
+        bodyEn: `Plan: ${input.planCode} · Status: ${input.status}`,
+        entityType: 'subscription',
+        entityId: existing.id,
+      }),
+    );
+  }
+
+  await db.batch(statements);
 }
 
 export async function listPlatformAuditLogs(

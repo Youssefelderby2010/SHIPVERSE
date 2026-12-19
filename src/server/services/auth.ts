@@ -10,6 +10,7 @@ import {
 } from '../security/crypto.ts';
 import { MIN_OWNER_PASSCODE_LENGTH } from '../security/validation.ts';
 import { buildAuditStatement, writeAuditLog } from './audit.ts';
+import { evaluateSubscriptionAccess, getTenantSubscriptionState } from './subscription.ts';
 import type { BootstrapStatus, SessionUserInfo, TenantStatus } from '../../shared/types.ts';
 
 export { MIN_OWNER_PASSCODE_LENGTH };
@@ -48,10 +49,12 @@ export interface TenantAuthContext {
   userId: string;
   tenantId: string;
   branchId: string | null;
+  courierId: string | null;
   tenantNameAr: string;
   tenantNameEn: string | null;
   tenantSlug: string;
   tenantStatus: TenantStatus;
+  currencyCode: string;
   email: string;
   fullName: string;
   role: string;
@@ -72,10 +75,12 @@ export function toSessionUserInfo(auth: AuthContext): SessionUserInfo {
       isPrimaryOwner: auth.isPrimaryOwner,
       tenantId: null,
       branchId: null,
+      courierId: null,
       tenantNameAr: null,
       tenantNameEn: null,
       tenantSlug: null,
       tenantStatus: null,
+      currencyCode: null,
       permissions: Array.from(auth.permissions),
       expiresAt: auth.expiresAt,
     };
@@ -88,10 +93,12 @@ export function toSessionUserInfo(auth: AuthContext): SessionUserInfo {
     role: auth.role,
     tenantId: auth.tenantId,
     branchId: auth.branchId,
+    courierId: auth.courierId,
     tenantNameAr: auth.tenantNameAr,
     tenantNameEn: auth.tenantNameEn,
     tenantSlug: auth.tenantSlug,
     tenantStatus: auth.tenantStatus,
+    currencyCode: auth.currencyCode,
     permissions: Array.from(auth.permissions),
     expiresAt: auth.expiresAt,
   };
@@ -787,12 +794,14 @@ export async function loginTenantUser(
       tenant_name_ar: string;
       tenant_name_en: string | null;
       tenant_slug: string;
+      currency_code: string;
       tenant_deleted_at: string | null;
     }>(
       `SELECT
          u.id, u.tenant_id, u.branch_id, u.email, u.full_name, u.password_hash, u.status,
          t.status AS tenant_status, t.name_ar AS tenant_name_ar,
          t.name_en AS tenant_name_en, t.slug AS tenant_slug,
+         t.currency_code,
          t.deleted_at AS tenant_deleted_at
        FROM users u
        INNER JOIN tenants t ON t.id = u.tenant_id
@@ -837,11 +846,33 @@ export async function loginTenantUser(
       throw new AppError(403, 'ACCOUNT_UNAVAILABLE', 'Account or company is currently suspended.');
     }
 
-    const { roleCode, permissions } = await loadTenantUserRoleAndPermissions(
-      db,
-      user.tenant_id,
-      user.id,
-    );
+    const subState = await getTenantSubscriptionState(db, user.tenant_id);
+    const subEval = evaluateSubscriptionAccess(subState);
+    if (!subEval.allowed) {
+      keepReservation = true;
+      await writeAuditLog(db, {
+        tenantId: user.tenant_id,
+        actorType: 'tenant',
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'auth.tenant_login',
+        resourceType: 'session',
+        outcome: 'denied',
+        metadata: { reason: subEval.code, subscriptionStatus: subState?.status ?? null },
+        ipAddress: meta.ipAddress,
+      });
+      throw new AppError(403, subEval.code, subEval.message);
+    }
+
+    const [{ roleCode, permissions }, courierLink] = await Promise.all([
+      loadTenantUserRoleAndPermissions(db, user.tenant_id, user.id),
+      db
+        .first<{ courier_id: string }>(
+          `SELECT courier_id FROM courier_user_links WHERE tenant_id = ? AND user_id = ?`,
+          [user.tenant_id, user.id],
+        )
+        .catch(() => null),
+    ]);
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
     const sessionId = generateId('ses');
@@ -906,10 +937,12 @@ export async function loginTenantUser(
         role: roleCode,
         tenantId: user.tenant_id,
         branchId: user.branch_id,
+        courierId: courierLink?.courier_id ?? null,
         tenantNameAr: user.tenant_name_ar,
         tenantNameEn: user.tenant_name_en,
         tenantSlug: user.tenant_slug,
         tenantStatus: user.tenant_status,
+        currencyCode: user.currency_code,
         permissions,
         expiresAt,
       },
@@ -992,12 +1025,14 @@ export async function resolveSession(
     tenant_name_ar: string;
     tenant_name_en: string | null;
     tenant_slug: string;
+    currency_code: string;
     tenant_deleted_at: string | null;
   }>(
     `SELECT
        u.id, u.tenant_id, u.branch_id, u.email, u.full_name, u.status,
        t.status AS tenant_status, t.name_ar AS tenant_name_ar,
        t.name_en AS tenant_name_en, t.slug AS tenant_slug,
+       t.currency_code,
        t.deleted_at AS tenant_deleted_at
      FROM users u
      INNER JOIN tenants t ON t.id = u.tenant_id
@@ -1014,11 +1049,21 @@ export async function resolveSession(
     return null;
   }
 
-  const { roleCode, permissions } = await loadTenantUserRoleAndPermissions(
-    db,
-    user.tenant_id,
-    user.id,
-  );
+  const subState = await getTenantSubscriptionState(db, user.tenant_id);
+  const subEval = evaluateSubscriptionAccess(subState, now);
+  if (!subEval.allowed) {
+    return null;
+  }
+
+  const [{ roleCode, permissions }, courierLink] = await Promise.all([
+    loadTenantUserRoleAndPermissions(db, user.tenant_id, user.id),
+    db
+      .first<{ courier_id: string }>(
+        `SELECT courier_id FROM courier_user_links WHERE tenant_id = ? AND user_id = ?`,
+        [user.tenant_id, user.id],
+      )
+      .catch(() => null),
+  ]);
   await db.run(`UPDATE sessions SET last_seen_at = ? WHERE id = ?`, [now, session.id]);
 
   return {
@@ -1027,10 +1072,12 @@ export async function resolveSession(
     userId: user.id,
     tenantId: user.tenant_id,
     branchId: user.branch_id,
+    courierId: courierLink?.courier_id ?? null,
     tenantNameAr: user.tenant_name_ar,
     tenantNameEn: user.tenant_name_en,
     tenantSlug: user.tenant_slug,
     tenantStatus: user.tenant_status,
+    currencyCode: user.currency_code,
     email: user.email,
     fullName: user.full_name,
     role: roleCode,
@@ -1065,4 +1112,70 @@ export async function revokeSession(
       ipAddress: meta.ipAddress,
     });
   }
+}
+
+export async function changeOwnPassword(
+  db: DatabaseAdapter,
+  auth: AuthContext,
+  input: { currentPassword: string; newPassword: string },
+  meta: RequestMeta,
+): Promise<void> {
+  const table = auth.subjectType === 'platform' ? 'platform_users' : 'users';
+  const whereSql =
+    auth.subjectType === 'platform'
+      ? `id = ? AND deleted_at IS NULL`
+      : `id = ? AND tenant_id = ? AND deleted_at IS NULL`;
+  const whereParams =
+    auth.subjectType === 'platform' ? [auth.userId] : [auth.userId, auth.tenantId];
+
+  const row = await db.first<{ password_hash: string }>(
+    `SELECT password_hash FROM ${table} WHERE ${whereSql}`,
+    whereParams,
+  );
+  if (!row) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User account not found.');
+  }
+
+  const valid = await verifyPassword(input.currentPassword, row.password_hash);
+  if (!valid) {
+    await writeAuditLog(db, {
+      tenantId: auth.subjectType === 'tenant' ? auth.tenantId : null,
+      actorType: auth.subjectType,
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'auth.password_change',
+      resourceType: auth.subjectType === 'platform' ? 'platform_user' : 'user',
+      resourceId: auth.userId,
+      outcome: 'denied',
+      metadata: { reason: 'invalid_current_password' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(401, 'INVALID_CURRENT_PASSWORD', 'Current password is incorrect.');
+  }
+
+  const now = new Date().toISOString();
+  const nextHash = await hashPassword(input.newPassword);
+  await db.batch([
+    {
+      sql: `UPDATE ${table} SET password_hash = ?, updated_at = ? WHERE ${whereSql}`,
+      params: [nextHash, now, ...whereParams],
+    },
+    {
+      // Revoke all other active sessions while preserving the current session.
+      sql: `UPDATE sessions SET revoked_at = ?
+            WHERE subject_type = ? AND subject_id = ? AND id != ? AND revoked_at IS NULL`,
+      params: [now, auth.subjectType, auth.userId, auth.sessionId],
+    },
+    buildAuditStatement({
+      tenantId: auth.subjectType === 'tenant' ? auth.tenantId : null,
+      actorType: auth.subjectType,
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'auth.password_change',
+      resourceType: auth.subjectType === 'platform' ? 'platform_user' : 'user',
+      resourceId: auth.userId,
+      outcome: 'success',
+      ipAddress: meta.ipAddress,
+    }),
+  ]);
 }

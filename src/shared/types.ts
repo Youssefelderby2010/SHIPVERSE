@@ -10,7 +10,93 @@ export type SubscriptionPlan = 'starter' | 'growth' | 'enterprise' | 'custom';
 export type SubscriptionStatus = 'trial' | 'active' | 'past_due' | 'suspended' | 'cancelled';
 export type BillingCycle = 'monthly' | 'annual';
 export type PlatformRole = 'platform_owner' | 'platform_admin' | 'platform_auditor';
-export type TenantRoleCode = 'company_admin' | 'branch_manager' | 'operations_staff';
+export type TenantRoleCode = 'company_admin' | 'branch_manager' | 'operations_staff' | 'courier';
+
+export type ShipmentStatus =
+  | 'created'
+  | 'confirmed'
+  | 'picked_up'
+  | 'in_transit'
+  | 'out_for_delivery'
+  | 'delivered'
+  | 'delivery_failed'
+  | 'return_requested'
+  | 'returned'
+  | 'cancelled';
+
+export type ShipmentPaymentType = 'prepaid' | 'cod';
+export type CollectionPaymentMethod = 'cash' | 'card' | 'bank_transfer';
+export type CollectionStatus = 'collected' | 'settled' | 'disputed';
+export type SettlementStatus = 'settled' | 'cancelled';
+export type ReturnStatus =
+  'requested' | 'approved' | 'picked_up' | 'received_at_branch' | 'completed' | 'rejected';
+export type ComplaintCategory =
+  'delay' | 'damage' | 'missing_item' | 'wrong_amount' | 'courier_behavior' | 'other';
+export type ComplaintPriority = 'low' | 'normal' | 'high' | 'urgent';
+export type ComplaintStatus = 'open' | 'investigating' | 'resolved' | 'closed';
+
+/**
+ * Authoritative Shipment State Machine transitions (enforced server-side).
+ */
+export const SHIPMENT_TRANSITIONS: Record<ShipmentStatus, readonly ShipmentStatus[]> = {
+  created: ['confirmed', 'picked_up', 'cancelled'],
+  confirmed: ['picked_up', 'cancelled'],
+  picked_up: ['in_transit', 'out_for_delivery', 'delivery_failed', 'return_requested'],
+  in_transit: ['out_for_delivery', 'delivery_failed', 'return_requested'],
+  out_for_delivery: ['delivered', 'delivery_failed', 'return_requested'],
+  delivery_failed: ['out_for_delivery', 'return_requested', 'cancelled'],
+  return_requested: ['returned'],
+  delivered: [],
+  returned: [],
+  cancelled: [],
+};
+
+/**
+ * Transitions allowed for a logged-in courier account on their own assigned shipments only.
+ */
+export const COURIER_ALLOWED_SHIPMENT_TRANSITIONS: readonly ShipmentStatus[] = [
+  'picked_up',
+  'out_for_delivery',
+  'delivered',
+  'delivery_failed',
+  'return_requested',
+];
+
+export const RETURN_TRANSITIONS: Record<ReturnStatus, readonly ReturnStatus[]> = {
+  requested: ['approved', 'rejected'],
+  approved: ['picked_up', 'rejected'],
+  picked_up: ['received_at_branch'],
+  received_at_branch: ['completed'],
+  completed: [],
+  rejected: [],
+};
+
+export const COMPLAINT_TRANSITIONS: Record<ComplaintStatus, readonly ComplaintStatus[]> = {
+  open: ['investigating', 'resolved', 'closed'],
+  investigating: ['resolved', 'closed'],
+  resolved: ['closed', 'investigating'],
+  closed: [],
+};
+
+/** Format integer minor units (halalas/cents) safely with zero float rounding drift. */
+export function formatMinorUnits(
+  cents: number,
+  currencyCode = 'SAR',
+  locale: Locale = 'ar',
+): string {
+  const safe = Number.isFinite(cents) ? Math.trunc(cents) : 0;
+  const amount = safe / 100;
+  try {
+    return new Intl.NumberFormat(locale === 'ar' ? 'ar-SA' : 'en-US', {
+      style: 'currency',
+      currency: currencyCode || 'SAR',
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount);
+  } catch {
+    return `${amount.toFixed(2)} ${currencyCode}`;
+  }
+}
 
 export interface BootstrapStatus {
   ownerInitialized: boolean;
@@ -27,10 +113,12 @@ export interface SessionUserInfo {
   isPrimaryOwner?: boolean;
   tenantId: string | null;
   branchId?: string | null;
+  courierId?: string | null;
   tenantNameAr?: string | null;
   tenantNameEn?: string | null;
   tenantSlug?: string | null;
   tenantStatus?: TenantStatus | null;
+  currencyCode?: string | null;
   permissions: string[];
   expiresAt: string;
 }
@@ -43,6 +131,7 @@ export interface PlatformOverview {
   totalBranches: number;
   totalUsers: number;
   totalCouriers: number;
+  totalShipments: number;
   recentAuditCount: number;
 }
 
@@ -60,6 +149,7 @@ export interface TenantSubscriptionDTO {
   maxCouriers: number;
   startsAt: string;
   endsAt: string | null;
+  isExpired?: boolean;
   notes: string | null;
   updatedAt: string;
 }
@@ -123,12 +213,18 @@ export interface TenantOverview {
     maxUsers: number;
     maxCouriers: number;
     endsAt: string | null;
+    isExpired?: boolean;
   } | null;
   counts: {
     branches: number;
     users: number;
     couriers: number;
     auditLogs: number;
+    shipments?: number;
+    deliveredShipments?: number;
+    merchants?: number;
+    openComplaints?: number;
+    unreadNotifications?: number;
   };
 }
 
@@ -151,6 +247,8 @@ export interface TenantUserDTO {
   id: string;
   branchId: string | null;
   branchNameAr: string | null;
+  linkedCourierId?: string | null;
+  linkedCourierName?: string | null;
   email: string;
   fullName: string;
   phone: string | null;
@@ -174,6 +272,8 @@ export interface CourierDTO {
   id: string;
   branchId: string;
   branchNameAr: string | null;
+  linkedUserId?: string | null;
+  linkedUserEmail?: string | null;
   code: string;
   fullName: string;
   phone: string;
@@ -199,4 +299,289 @@ export interface AuditLogDTO {
   metadata: Record<string, unknown> | null;
   ipAddress: string | null;
   createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Operations DTOs (Phase 02–05 Full Development)
+// ---------------------------------------------------------------------------
+
+export interface MerchantDTO {
+  id: string;
+  branchId: string | null;
+  branchNameAr: string | null;
+  code: string;
+  name: string;
+  contactName: string | null;
+  phone: string;
+  email: string | null;
+  city: string;
+  address: string | null;
+  notes: string | null;
+  status: 'active' | 'inactive' | 'archived';
+  shipmentCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerDTO {
+  id: string;
+  fullName: string;
+  phone: string;
+  email: string | null;
+  city: string;
+  district: string | null;
+  address: string | null;
+  notes: string | null;
+  status: 'active' | 'archived';
+  shipmentCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PricingRuleDTO {
+  id: string;
+  name: string;
+  originCity: string | null;
+  destinationCity: string | null;
+  isDefault: boolean;
+  baseFeeCents: number;
+  weightIncludedGrams: number;
+  extraKgFeeCents: number;
+  codFeeCents: number;
+  returnFeeCents: number;
+  currencyCode: string;
+  status: 'active' | 'inactive' | 'archived';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PricingQuoteDTO {
+  pricingRuleId: string | null;
+  pricingRuleName: string | null;
+  currencyCode: string;
+  deliveryFeeCents: number;
+  codFeeCents: number;
+  returnFeeCents: number;
+  codAmountCents: number;
+  totalDueCents: number;
+}
+
+export interface ShipmentDTO {
+  id: string;
+  trackingNumber: string;
+  branchId: string;
+  branchNameAr: string | null;
+  merchantId: string | null;
+  merchantName: string | null;
+  customerId: string | null;
+  assignedCourierId: string | null;
+  assignedCourierName: string | null;
+  pricingRuleId: string | null;
+  recipientName: string;
+  recipientPhone: string;
+  recipientCity: string;
+  recipientAddress: string;
+  originCity: string;
+  weightGrams: number;
+  pieces: number;
+  paymentType: ShipmentPaymentType;
+  currencyCode: string;
+  deliveryFeeCents: number;
+  codAmountCents: number;
+  codFeeCents: number;
+  returnFeeCents: number;
+  totalDueCents: number;
+  status: ShipmentStatus;
+  failureReason: string | null;
+  deliveryNotes: string | null;
+  externalRef: string | null;
+  hasCollection: boolean;
+  collectionStatus: CollectionStatus | null;
+  assignedAt: string | null;
+  pickedUpAt: string | null;
+  deliveredAt: string | null;
+  cancelledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ShipmentEventDTO {
+  id: string;
+  shipmentId: string;
+  eventType: string;
+  statusFrom: string | null;
+  statusTo: string | null;
+  locationCity: string | null;
+  actorType: 'platform' | 'tenant' | 'courier' | 'system';
+  actorName: string | null;
+  note: string | null;
+  isPublic: boolean;
+  createdAt: string;
+}
+
+export interface PublicTrackingDTO {
+  trackingNumber: string;
+  companyNameAr: string;
+  companyNameEn: string | null;
+  status: ShipmentStatus;
+  originCity: string;
+  recipientCity: string;
+  pieces: number;
+  paymentType: ShipmentPaymentType;
+  createdAt: string;
+  updatedAt: string;
+  deliveredAt: string | null;
+  events: Array<{
+    statusTo: string | null;
+    eventType: string;
+    locationCity: string | null;
+    note: string | null;
+    createdAt: string;
+  }>;
+}
+
+export interface CollectionDTO {
+  id: string;
+  branchId: string;
+  branchNameAr: string | null;
+  shipmentId: string;
+  trackingNumber: string;
+  courierId: string;
+  courierName: string;
+  settlementId: string | null;
+  currencyCode: string;
+  codAmountCents: number;
+  deliveryFeeCents: number;
+  totalCollectedCents: number;
+  paymentMethod: CollectionPaymentMethod;
+  status: CollectionStatus;
+  notes: string | null;
+  collectedAt: string;
+  settledAt: string | null;
+  createdAt: string;
+}
+
+export interface CourierBalanceDTO {
+  courierId: string;
+  courierCode: string;
+  courierName: string;
+  branchNameAr: string | null;
+  unsettledCount: number;
+  unsettledCodCents: number;
+  unsettledFeeCents: number;
+  unsettledTotalCents: number;
+  settledTotalCents: number;
+  currencyCode: string;
+}
+
+export interface CourierSettlementDTO {
+  id: string;
+  branchId: string | null;
+  courierId: string;
+  courierName: string;
+  referenceCode: string;
+  currencyCode: string;
+  collectionsCount: number;
+  totalCodCents: number;
+  totalFeeCents: number;
+  netAmountCents: number;
+  status: SettlementStatus;
+  notes: string | null;
+  settledAt: string;
+  createdAt: string;
+}
+
+export interface ShipmentReturnDTO {
+  id: string;
+  branchId: string;
+  branchNameAr: string | null;
+  shipmentId: string;
+  trackingNumber: string;
+  courierId: string | null;
+  courierName: string | null;
+  reason: string;
+  status: ReturnStatus;
+  returnFeeCents: number;
+  currencyCode: string;
+  notes: string | null;
+  requestedAt: string;
+  completedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ComplaintDTO {
+  id: string;
+  branchId: string | null;
+  branchNameAr: string | null;
+  ticketCode: string;
+  shipmentId: string | null;
+  trackingNumber: string | null;
+  customerId: string | null;
+  merchantId: string | null;
+  category: ComplaintCategory;
+  priority: ComplaintPriority;
+  subject: string;
+  description: string;
+  status: ComplaintStatus;
+  assignedTo: string | null;
+  resolutionNotes: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationDTO {
+  id: string;
+  userId: string | null;
+  courierId: string | null;
+  type: string;
+  titleAr: string;
+  titleEn: string;
+  bodyAr: string;
+  bodyEn: string;
+  entityType: string | null;
+  entityId: string | null;
+  isRead: boolean;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface ReportsSummaryDTO {
+  currencyCode: string;
+  totals: {
+    shipments: number;
+    delivered: number;
+    inProgress: number;
+    failed: number;
+    returned: number;
+    cancelled: number;
+    deliveryRatePct: number;
+    codVolumeCents: number;
+    deliveryFeesCents: number;
+    collectedCents: number;
+    unsettledCents: number;
+    settledCents: number;
+    openComplaints: number;
+    pendingReturns: number;
+  };
+  byStatus: Array<{ status: ShipmentStatus; count: number }>;
+  byBranch: Array<{
+    branchId: string;
+    branchNameAr: string;
+    totalShipments: number;
+    deliveredShipments: number;
+    failedShipments: number;
+    codCents: number;
+    feesCents: number;
+  }>;
+  byCourier: Array<{
+    courierId: string;
+    courierName: string;
+    assignedShipments: number;
+    deliveredShipments: number;
+    failedShipments: number;
+    unsettledCents: number;
+    settledCents: number;
+  }>;
+  dailyVolume: Array<{ date: string; created: number; delivered: number }>;
 }

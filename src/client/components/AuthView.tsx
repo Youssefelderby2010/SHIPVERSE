@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type KeyboardEvent } from 'react';
+import authHeroImg from '../../assets/images/shipverse_auth_hero_1797676037503.jpg';
 import type { BootstrapStatus, Locale, SessionUserInfo } from '../../shared/types.ts';
 import { apiRequest, ApiError, setMemorySessionToken } from '../api.ts';
 import { t } from '../i18n.ts';
@@ -15,6 +16,52 @@ import {
 
 type AuthMode = 'tenant_login' | 'platform_login' | 'register_company';
 
+function evaluatePasswordStrength(value: string): 0 | 1 | 2 | 3 | 4 {
+  if (!value) return 0;
+  let score = 0;
+  if (value.length >= 6) score += 1;
+  if (value.length >= 10) score += 1;
+  if (/[a-z]/.test(value) && /[A-Z]/.test(value)) score += 1;
+  if (/\d/.test(value) || /[^a-zA-Z0-9]/.test(value)) score += 1;
+  return Math.min(4, Math.max(1, score)) as 0 | 1 | 2 | 3 | 4;
+}
+
+function PasswordStrengthMeter({ value, locale }: { value: string; locale: Locale }) {
+  if (!value) return null;
+  const score = evaluatePasswordStrength(value);
+  const label =
+    score <= 1
+      ? t(locale, 'passwordStrengthWeak')
+      : score <= 2
+        ? t(locale, 'passwordStrengthMedium')
+        : t(locale, 'passwordStrengthStrong');
+  const activeColor =
+    score <= 1 ? 'var(--sv-danger)' : score <= 2 ? 'var(--sv-warning)' : 'var(--sv-success)';
+  const textColor =
+    score <= 1
+      ? 'text-[var(--sv-danger-text)]'
+      : score <= 2
+        ? 'text-[var(--sv-warning-text)]'
+        : 'text-[var(--sv-success-text)]';
+
+  return (
+    <div className="flex items-center gap-2 pt-0.5" aria-live="polite">
+      <div className="grid grid-cols-4 gap-1 flex-1">
+        {[1, 2, 3, 4].map((bar) => (
+          <span
+            key={bar}
+            className="h-1 rounded-full transition-colors duration-200"
+            style={{
+              backgroundColor: bar <= score ? activeColor : 'var(--sv-border)',
+            }}
+          />
+        ))}
+      </div>
+      <span className={`text-[11px] font-medium whitespace-nowrap ${textColor}`}>{label}</span>
+    </div>
+  );
+}
+
 function PasswordInput({
   value,
   onChange,
@@ -23,6 +70,8 @@ function PasswordInput({
   autoComplete,
   locale,
   disabled,
+  showStrength = false,
+  placeholder,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -31,6 +80,8 @@ function PasswordInput({
   autoComplete?: string;
   locale: Locale;
   disabled?: boolean;
+  showStrength?: boolean;
+  placeholder?: string;
 }) {
   const [visible, setVisible] = useState(false);
   const [capsLockOn, setCapsLockOn] = useState(false);
@@ -51,11 +102,12 @@ function PasswordInput({
         />
         <input
           type={visible ? 'text' : 'password'}
-          className={`${inputClass} ps-9 pe-10`}
+          className={`${inputClass} ps-9 pe-12 sm:pe-10`}
           required={required}
           minLength={minLength}
           disabled={disabled}
           autoComplete={autoComplete}
+          placeholder={placeholder}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyUp={updateCapsLock}
@@ -68,11 +120,12 @@ function PasswordInput({
           onClick={() => setVisible((prev) => !prev)}
           title={visible ? t(locale, 'hidePassword') : t(locale, 'showPassword')}
           aria-label={visible ? t(locale, 'hidePassword') : t(locale, 'showPassword')}
-          className="absolute top-1/2 -translate-y-1/2 end-2 w-7 h-7 inline-flex items-center justify-center rounded-md text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          className="absolute top-1/2 -translate-y-1/2 end-1 w-10 h-10 sm:w-8 sm:h-8 inline-flex items-center justify-center rounded-lg text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)] hover:bg-[var(--sv-surface-subtle)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
         >
           <AppIcon name={visible ? 'hidePassword' : 'showPassword'} variant="table" />
         </button>
       </div>
+      {showStrength ? <PasswordStrengthMeter value={value} locale={locale} /> : null}
       {capsLockOn ? (
         <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--sv-warning-text)]">
           <AppIcon name="warning" variant="inline" />
@@ -83,78 +136,87 @@ function PasswordInput({
   );
 }
 
-/**
- * Architectural logistics routing motif rendered with pure vector strokes.
- * Crisp at every DPI, zero external requests, zero fake telemetry numbers.
- */
-function RouteNetworkBackdrop() {
+function IconInput({
+  icon,
+  type = 'text',
+  value,
+  onChange,
+  required,
+  disabled,
+  autoFocus,
+  autoComplete,
+  placeholder,
+  dir = 'ltr',
+  maxLength,
+  className = '',
+}: {
+  icon: ShipverseIconName;
+  type?: string;
+  value: string;
+  onChange: (next: string) => void;
+  required?: boolean;
+  disabled?: boolean;
+  autoFocus?: boolean;
+  autoComplete?: string;
+  placeholder?: string;
+  dir?: 'ltr' | 'rtl';
+  maxLength?: number;
+  className?: string;
+}) {
   return (
-    <svg
-      viewBox="0 0 640 900"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      aria-hidden="true"
-      preserveAspectRatio="xMidYMid slice"
-      className="absolute inset-0 w-full h-full pointer-events-none select-none opacity-65"
-    >
-      <defs>
-        <pattern id="sv-auth-grid" width="48" height="48" patternUnits="userSpaceOnUse">
-          <path
-            d="M 48 0 L 0 0 0 48"
-            stroke="var(--sv-brand-panel-border)"
-            strokeWidth="0.75"
-            opacity="0.55"
-          />
-        </pattern>
-        <radialGradient id="sv-auth-fade" cx="50%" cy="35%" r="65%">
-          <stop offset="0%" stopColor="var(--sv-accent)" stopOpacity="0.14" />
-          <stop offset="100%" stopColor="var(--sv-brand-panel-bg)" stopOpacity="0" />
-        </radialGradient>
-      </defs>
-
-      <rect width="640" height="900" fill="url(#sv-auth-grid)" />
-      <rect width="640" height="900" fill="url(#sv-auth-fade)" />
-
-      {/* Subtle dispatch arcs */}
-      <g stroke="var(--sv-brand-panel-border)" strokeWidth="1.25">
-        <path d="M-20 680 C 120 560, 260 590, 420 430 S 590 250, 660 220" strokeDasharray="5 7" />
-        <path d="M-10 470 C 140 420, 240 280, 380 260 S 540 160, 670 110" />
-        <path d="M120 920 C 190 730, 340 650, 470 520 S 600 410, 670 360" opacity="0.7" />
-      </g>
-
-      {/* Subtle hub coordinates */}
-      <g stroke="#2DD4BF" strokeWidth="1.5" opacity="0.5">
-        <circle cx="420" cy="430" r="18" strokeOpacity="0.3" />
-        <circle cx="420" cy="430" r="5" fill="var(--sv-brand-panel-bg)" />
-        <circle cx="380" cy="260" r="14" strokeOpacity="0.25" />
-        <circle cx="380" cy="260" r="4" fill="var(--sv-brand-panel-bg)" />
-      </g>
-      <g stroke="#38BDF8" strokeWidth="1.5" opacity="0.45">
-        <circle cx="195" cy="575" r="12" strokeOpacity="0.28" />
-        <circle cx="195" cy="575" r="3.5" fill="var(--sv-brand-panel-bg)" />
-        <circle cx="470" cy="520" r="12" strokeOpacity="0.25" />
-        <circle cx="470" cy="520" r="3.5" fill="var(--sv-brand-panel-bg)" />
-      </g>
-    </svg>
+    <div className="relative" dir={dir}>
+      <AppIcon
+        name={icon}
+        variant="table"
+        className="absolute top-1/2 -translate-y-1/2 start-3 text-[var(--sv-text-subtle)] pointer-events-none"
+      />
+      <input
+        type={type}
+        className={`${inputClass} ps-9 ${className}`.trim()}
+        required={required}
+        disabled={disabled}
+        autoFocus={autoFocus}
+        autoComplete={autoComplete}
+        placeholder={placeholder}
+        maxLength={maxLength}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </div>
   );
+}
+
+function slugifyCompanyName(value: string): string {
+  return value
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
 }
 
 export function AuthView({
   locale,
   onToggleLocale,
+  onOpenTracking,
   bootstrap,
   onAuthenticated,
 }: {
   locale: Locale;
   onToggleLocale: () => void;
+  onOpenTracking?: () => void;
   bootstrap: BootstrapStatus;
   onAuthenticated: (user: SessionUserInfo) => void;
 }) {
   const [mode, setMode] = useState<AuthMode>('tenant_login');
+  const [regStep, setRegStep] = useState<1 | 2>(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [regSubmitted, setRegSubmitted] = useState(false);
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
 
   // Login fields
   const [email, setEmail] = useState('');
@@ -176,6 +238,7 @@ export function AuthView({
   const [companyNameAr, setCompanyNameAr] = useState('');
   const [companyNameEn, setCompanyNameEn] = useState('');
   const [slug, setSlug] = useState('');
+  const [slugTouched, setSlugTouched] = useState(false);
   const [adminName, setAdminName] = useState('');
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPhone, setAdminPhone] = useState('');
@@ -210,10 +273,26 @@ export function AuthView({
 
   function switchMode(next: AuthMode) {
     setMode(next);
+    setRegStep(1);
     setError(null);
     setNotice(null);
     setRegSubmitted(false);
     setOwnerResetOpen(false);
+  }
+
+  function handleNextRegStep() {
+    setError(null);
+    if (
+      !companyNameAr.trim() ||
+      !slug.trim() ||
+      !city.trim() ||
+      !countryCode.trim() ||
+      !currencyCode.trim()
+    ) {
+      setError(t(locale, 'registerStepRequiredError'));
+      return;
+    }
+    setRegStep(2);
   }
 
   async function handleOwnerReset(e: FormEvent) {
@@ -318,22 +397,78 @@ export function AuthView({
     }
   }
 
-  const formContainerWidth = mode === 'register_company' ? 'max-w-[560px]' : 'max-w-[440px]';
+  const activeKicker =
+    mode === 'register_company'
+      ? t(locale, 'authKickerRegister')
+      : showOwnerSetup
+        ? t(locale, 'authKickerSetup')
+        : showOwnerReset
+          ? t(locale, 'authKickerReset')
+          : mode === 'platform_login'
+            ? t(locale, 'authKickerPlatform')
+            : t(locale, 'authKickerTenant');
+
+  const activeHeading =
+    mode === 'register_company'
+      ? t(locale, 'registerCompanyHeading')
+      : showOwnerSetup
+        ? t(locale, 'ownerSetupTitle')
+        : showOwnerReset
+          ? t(locale, 'ownerResetHeading')
+          : mode === 'platform_login'
+            ? t(locale, 'platformLoginHeading')
+            : t(locale, 'companyLoginHeading');
+
+  const activeDesc =
+    mode === 'register_company'
+      ? t(locale, 'registerCompanyDesc')
+      : showOwnerSetup
+        ? t(locale, 'ownerSetupDesc')
+        : showOwnerReset
+          ? t(locale, 'ownerResetDesc')
+          : mode === 'platform_login'
+            ? t(locale, 'platformWelcomeDesc')
+            : t(locale, 'tenantWelcomeDesc');
+
+  const formContainerWidth = mode === 'register_company' ? 'max-w-[540px]' : 'max-w-[440px]';
 
   return (
     <div className="min-h-screen bg-[var(--sv-canvas)] text-[var(--sv-text)] grid lg:grid-cols-12">
-      {/* Desktop full-height architectural brand panel */}
+      {/* Desktop full-height architectural photography brand panel */}
       <aside className="hidden lg:flex lg:col-span-5 relative overflow-hidden bg-[var(--sv-brand-panel-bg)] border-e border-[var(--sv-brand-panel-border)] text-[var(--sv-brand-panel-text)] flex-col justify-between p-10 xl:p-12">
-        <RouteNetworkBackdrop />
+        {!heroImgFailed ? (
+          <img
+            src={authHeroImg}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            onError={() => setHeroImgFailed(true)}
+            className="absolute inset-0 w-full h-full object-cover object-center scale-[1.01] select-none pointer-events-none"
+          />
+        ) : null}
 
+        {/* Calibrated dark navy scrim ensuring >= 7:1 text legibility */}
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-gradient-to-b from-[#081122]/92 via-[#091428]/78 to-[#070f1e]/95 pointer-events-none"
+        />
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-gradient-to-tr from-[#0d7377]/20 via-transparent to-transparent pointer-events-none"
+        />
+
+        {/* Brand mark */}
         <div className="relative z-10 flex items-center gap-3">
-          <BrandLogo size={34} />
-          <span className="text-lg font-bold tracking-tight">{t(locale, 'brand')}</span>
+          <BrandLogo size={36} />
+          <span className="text-lg font-bold tracking-tight text-[var(--sv-brand-panel-text)]">
+            {t(locale, 'brand')}
+          </span>
         </div>
 
+        {/* Hero message + clean unboxed security pillars */}
         <div className="relative z-10 space-y-8 my-auto py-12 max-w-md">
           <div className="space-y-4">
-            <h1 className="text-3xl xl:text-[34px] font-bold tracking-tight leading-[1.2] text-balance text-[var(--sv-brand-panel-text)]">
+            <h1 className="text-[30px] xl:text-[36px] font-bold tracking-tight leading-[1.2] text-balance text-[var(--sv-brand-panel-text)]">
               {t(locale, 'authHeroHeadline')}
             </h1>
             <p className="text-[15px] text-[var(--sv-brand-panel-muted)] leading-relaxed">
@@ -341,17 +476,17 @@ export function AuthView({
             </p>
           </div>
 
-          <div className="pt-8 border-t border-[var(--sv-brand-panel-border)] space-y-5">
+          <div className="pt-7 border-t border-white/15 space-y-5">
             {pillars.map((pillar) => (
               <div key={pillar.title} className="flex items-start gap-3.5">
-                <span className="mt-0.5 text-teal-400 shrink-0">
+                <span className="mt-0.5 text-teal-300 shrink-0">
                   <AppIcon name={pillar.icon} variant="action" />
                 </span>
                 <div className="min-w-0 space-y-0.5">
                   <div className="text-sm font-semibold text-[var(--sv-brand-panel-text)]">
                     {pillar.title}
                   </div>
-                  <p className="text-xs text-[var(--sv-brand-panel-subtle)] leading-relaxed">
+                  <p className="text-xs text-[var(--sv-brand-panel-muted)]/90 leading-relaxed">
                     {pillar.desc}
                   </p>
                 </div>
@@ -360,105 +495,153 @@ export function AuthView({
           </div>
         </div>
 
-        <div className="relative z-10 text-xs text-[var(--sv-brand-panel-subtle)]">
-          {t(locale, 'authHeroFooter')}
+        {/* Quiet footer */}
+        <div className="relative z-10 flex items-center justify-between gap-4 text-xs text-[var(--sv-brand-panel-subtle)]">
+          <span>{t(locale, 'authHeroFooter')}</span>
         </div>
       </aside>
 
-      {/* Main auth workspace */}
-      <div className="lg:col-span-7 flex flex-col min-h-screen bg-[var(--sv-surface)]">
+      {/* Main authentication workspace */}
+      <div className="lg:col-span-7 flex flex-col min-h-screen bg-[var(--sv-canvas)] lg:bg-[var(--sv-surface)]">
         {/* Top utility bar */}
-        <header className="h-16 px-5 sm:px-8 flex items-center justify-between gap-4 shrink-0 border-b border-[var(--sv-border-subtle)] lg:border-b-0">
-          <div className="flex items-center gap-2.5 lg:invisible">
-            <BrandLogo size={28} />
-            <span className="text-base font-bold tracking-tight text-[var(--sv-text)] whitespace-nowrap">
-              {t(locale, 'brand')}
-            </span>
-          </div>
+        <header className="sticky top-0 z-20 pt-safe bg-[var(--sv-header-bg)] backdrop-blur-md lg:bg-transparent lg:backdrop-blur-none border-b border-[var(--sv-border-subtle)] lg:border-b-0 shrink-0">
+          <div className="h-14 sm:h-16 px-4 sm:px-8 flex items-center justify-between gap-2 sm:gap-4">
+            <div className="flex items-center gap-2.5 lg:invisible min-w-0">
+              <BrandLogo size={28} />
+              <span className="text-[15px] font-bold tracking-tight text-[var(--sv-text)] whitespace-nowrap truncate">
+                {t(locale, 'brand')}
+              </span>
+            </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <ThemeToggle locale={locale} />
-            <button
-              type="button"
-              onClick={onToggleLocale}
-              title={t(locale, 'langSwitch')}
-              aria-label={t(locale, 'langSwitch')}
-              className="inline-flex items-center gap-1.5 h-9 px-2.5 sm:px-3 text-xs font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] transition-colors cursor-pointer whitespace-nowrap shadow-[var(--sv-shadow-xs)]"
-            >
-              <AppIcon name="language" variant="header" />
-              <span>{t(locale, 'langSwitch')}</span>
-            </button>
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {onOpenTracking ? (
+                <button
+                  type="button"
+                  onClick={onOpenTracking}
+                  aria-label={t(locale, 'publicTrackingLink')}
+                  title={t(locale, 'publicTrackingLink')}
+                  className="inline-flex items-center justify-center gap-1.5 min-w-[40px] h-10 sm:h-9 px-2.5 sm:px-3 text-xs font-medium text-[var(--sv-accent-text)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl sm:rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] transition-all active:scale-95 cursor-pointer whitespace-nowrap shadow-[var(--sv-shadow-xs)]"
+                >
+                  <AppIcon name="route" variant="header" />
+                  <span className="hidden sm:inline">{t(locale, 'publicTrackingLink')}</span>
+                </button>
+              ) : null}
+              <ThemeToggle locale={locale} />
+              <button
+                type="button"
+                onClick={onToggleLocale}
+                title={t(locale, 'langSwitch')}
+                aria-label={t(locale, 'langSwitch')}
+                className="inline-flex items-center justify-center gap-1.5 min-w-[40px] h-10 sm:h-9 px-2.5 sm:px-3 text-xs font-medium text-[var(--sv-text-secondary)] bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl sm:rounded-lg hover:bg-[var(--sv-surface-subtle)] hover:border-[var(--sv-border-strong)] transition-all active:scale-95 cursor-pointer whitespace-nowrap shadow-[var(--sv-shadow-xs)]"
+              >
+                <AppIcon name="language" variant="header" className="hidden sm:block" />
+                <span className="sm:hidden font-semibold">{locale === 'ar' ? 'EN' : 'ع'}</span>
+                <span className="hidden sm:inline">{t(locale, 'langSwitch')}</span>
+              </button>
+            </div>
           </div>
         </header>
 
-        {/* Centered form container */}
-        <main className="flex-1 flex flex-col justify-center px-5 py-8 sm:px-8 lg:px-12 sv-animate-view">
+        {/* Mobile compact architectural visual banner (keeps form comfortably above the fold) */}
+        <div className="lg:hidden relative h-[112px] sm:h-[140px] w-full overflow-hidden bg-[var(--sv-brand-panel-bg)] shrink-0">
+          {!heroImgFailed ? (
+            <img
+              src={authHeroImg}
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              onError={() => setHeroImgFailed(true)}
+              className="w-full h-full object-cover object-center"
+            />
+          ) : null}
           <div
-            className={`w-full ${formContainerWidth} mx-auto transition-[max-width] duration-200`}
+            aria-hidden="true"
+            className="absolute inset-0 bg-gradient-to-t from-[#081122]/92 via-[#091428]/65 to-[#081122]/45"
+          />
+          <div className="absolute inset-x-0 bottom-0 px-4 pb-4 flex flex-col justify-end gap-0.5">
+            <h1 className="text-[17px] sm:text-xl font-bold tracking-tight text-balance text-[var(--sv-brand-panel-text)] leading-snug">
+              {t(locale, 'authHeroHeadline')}
+            </h1>
+            <p className="text-[11px] sm:text-xs text-[var(--sv-brand-panel-muted)] truncate">
+              {t(locale, 'platformSubtitle')}
+            </p>
+          </div>
+        </div>
+
+        {/* Form container */}
+        <main className="flex-1 flex flex-col justify-start lg:justify-center px-3.5 py-4 sm:px-8 sm:py-8 lg:px-12 pb-[max(2rem,env(safe-area-inset-bottom))] sv-animate-view">
+          <div
+            className={`w-full ${formContainerWidth} mx-auto transition-[max-width] duration-200 bg-[var(--sv-surface)] lg:bg-transparent border border-[var(--sv-border)] lg:border-0 rounded-2xl lg:rounded-none p-5 sm:p-6 lg:p-0 shadow-[var(--sv-shadow-sm)] lg:shadow-none`}
           >
-            {/* Mode heading */}
-            <div className="space-y-1.5 mb-6">
-              <h2 className="text-2xl font-bold tracking-tight text-[var(--sv-text)] text-balance">
-                {mode === 'register_company'
-                  ? t(locale, 'registerCompanyHeading')
-                  : showOwnerSetup
-                    ? t(locale, 'ownerSetupTitle')
-                    : showOwnerReset
-                      ? t(locale, 'ownerResetHeading')
-                      : mode === 'platform_login'
-                        ? t(locale, 'platformLoginHeading')
-                        : t(locale, 'companyLoginHeading')}
+            {/* Mode heading with quiet unboxed kicker */}
+            <div className="space-y-1.5 mb-5 sm:mb-6">
+              <div className="text-xs font-semibold text-[var(--sv-accent-text)]">
+                {activeKicker}
+              </div>
+              <h2 className="text-xl sm:text-[26px] font-bold tracking-tight text-[var(--sv-text)] text-balance leading-tight">
+                {activeHeading}
               </h2>
-              <p className="text-sm text-[var(--sv-text-subtle)] leading-relaxed">
-                {mode === 'register_company'
-                  ? t(locale, 'registerCompanyDesc')
-                  : showOwnerSetup
-                    ? t(locale, 'ownerSetupDesc')
-                    : showOwnerReset
-                      ? t(locale, 'ownerResetDesc')
-                      : mode === 'platform_login'
-                        ? t(locale, 'platformWelcomeDesc')
-                        : t(locale, 'tenantWelcomeDesc')}
+              <p className="text-[13px] sm:text-sm text-[var(--sv-text-subtle)] leading-relaxed">
+                {activeDesc}
               </p>
             </div>
 
-            {/* Interactive segmented role/mode selector */}
-            <div
-              className="grid grid-cols-1 sm:grid-cols-3 gap-1 p-1 bg-[var(--sv-surface-subtle)] border border-[var(--sv-border-subtle)] rounded-xl mb-6"
-              role="tablist"
-            >
-              {(
-                [
-                  ['tenant_login', t(locale, 'companyLoginTab'), 'companies'],
-                  ['platform_login', t(locale, 'platformLoginTab'), 'security'],
-                  ['register_company', t(locale, 'registerCompanyTab'), 'add'],
-                ] as const
-              ).map(([tabId, label, icon]) => (
-                <button
-                  key={tabId}
-                  type="button"
-                  role="tab"
-                  aria-selected={mode === tabId}
-                  onClick={() => switchMode(tabId)}
-                  className={`inline-flex items-center justify-center gap-1.5 h-10 sm:h-9 px-2.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap min-w-0 ${
-                    mode === tabId
-                      ? 'bg-[var(--sv-surface)] text-[var(--sv-text)] border-[var(--sv-border)] shadow-[var(--sv-shadow-xs)]'
-                      : 'text-[var(--sv-text-muted)] hover:text-[var(--sv-text)] border-transparent'
-                  }`}
-                >
-                  <AppIcon
-                    name={icon}
-                    variant="inline"
-                    className={
-                      mode === tabId
-                        ? 'text-[var(--sv-accent-text)]'
-                        : 'text-[var(--sv-text-subtle)]'
-                    }
-                  />
-                  <span className="truncate">{label}</span>
-                </button>
-              ))}
-            </div>
+            {/* Interactive 3-mode segmented selector — fits cleanly on 360px+ with zero clipping */}
+            {!showOwnerSetup && !showOwnerReset ? (
+              <div
+                className="grid grid-cols-3 gap-1 p-1 bg-[var(--sv-surface-subtle)] border border-[var(--sv-border-subtle)] rounded-xl mb-5 sm:mb-6"
+                role="tablist"
+              >
+                {(
+                  [
+                    [
+                      'tenant_login',
+                      t(locale, 'companyLoginTab'),
+                      t(locale, 'companyLoginTabShort'),
+                      'companies',
+                    ],
+                    [
+                      'platform_login',
+                      t(locale, 'platformLoginTab'),
+                      t(locale, 'platformLoginTabShort'),
+                      'security',
+                    ],
+                    [
+                      'register_company',
+                      t(locale, 'registerCompanyTab'),
+                      t(locale, 'registerCompanyTabShort'),
+                      'add',
+                    ],
+                  ] as const
+                ).map(([tabId, fullLabel, shortLabel, icon]) => {
+                  const active = mode === tabId;
+                  return (
+                    <button
+                      key={tabId}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => switchMode(tabId)}
+                      className={`inline-flex items-center justify-center gap-1.5 min-h-[42px] sm:min-h-0 sm:h-9 px-2 text-xs font-medium rounded-lg border transition-all cursor-pointer whitespace-nowrap min-w-0 active:scale-[0.98] ${
+                        active
+                          ? 'bg-[var(--sv-surface)] text-[var(--sv-text)] border-[var(--sv-border)] shadow-[var(--sv-shadow-xs)]'
+                          : 'text-[var(--sv-text-muted)] hover:text-[var(--sv-text)] border-transparent'
+                      }`}
+                    >
+                      <AppIcon
+                        name={icon}
+                        variant="inline"
+                        className={
+                          active ? 'text-[var(--sv-accent-text)]' : 'text-[var(--sv-text-subtle)]'
+                        }
+                      />
+                      <span className="sm:hidden truncate">{shortLabel}</span>
+                      <span className="hidden sm:inline truncate">{fullLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
 
             {error ? (
               <div className="mb-5">
@@ -483,128 +666,206 @@ export function AuthView({
 
             {mode === 'register_company' ? (
               regSubmitted ? (
-                <div className="py-10 text-center space-y-4">
-                  <div className="w-12 h-12 rounded-xl bg-[var(--sv-success-soft)] border border-[var(--sv-success-soft-border)] text-[var(--sv-success-text)] flex items-center justify-center mx-auto">
-                    <AppIcon name="success" size={24} />
+                <div className="py-8 text-center space-y-4">
+                  <div className="w-14 h-14 rounded-2xl bg-[var(--sv-success-soft)] border border-[var(--sv-success-soft-border)] text-[var(--sv-success-text)] flex items-center justify-center mx-auto">
+                    <AppIcon name="success" size={28} />
                   </div>
-                  <h3 className="text-lg font-semibold text-[var(--sv-text)]">
-                    {t(locale, 'registrationSuccessTitle')}
-                  </h3>
-                  <p className="text-sm text-[var(--sv-text-muted)] max-w-md mx-auto leading-relaxed">
-                    {t(locale, 'registrationSuccessDesc')}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => switchMode('tenant_login')}
-                    className={secondaryBtnClass}
-                  >
-                    <AppIcon name={isRtl ? 'arrowRight' : 'arrowLeft'} variant="table" />
-                    <span>{t(locale, 'backToLogin')}</span>
-                  </button>
+                  <div className="space-y-1.5">
+                    <h3 className="text-lg font-bold text-[var(--sv-text)]">
+                      {t(locale, 'registrationSuccessTitle')}
+                    </h3>
+                    <p className="text-sm text-[var(--sv-text-muted)] max-w-md mx-auto leading-relaxed">
+                      {t(locale, 'registrationSuccessDesc')}
+                    </p>
+                  </div>
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => switchMode('tenant_login')}
+                      className={`${primaryBtnClass} min-w-[200px]`}
+                    >
+                      <AppIcon name={isRtl ? 'arrowRight' : 'arrowLeft'} variant="table" />
+                      <span>{t(locale, 'backToLogin')}</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <form onSubmit={handleRegisterCompany} className="space-y-5">
-                  <div className="space-y-3.5">
-                    <div className="text-xs font-semibold text-[var(--sv-text-secondary)]">
-                      {t(locale, 'registerCompanySectionCompany')}
+                  {/* Clean 2-step progress indicator */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setError(null);
+                          setRegStep(1);
+                        }}
+                        className={`font-semibold transition-colors cursor-pointer ${
+                          regStep === 1
+                            ? 'text-[var(--sv-accent-text)]'
+                            : 'text-[var(--sv-text-muted)] hover:text-[var(--sv-text)]'
+                        }`}
+                      >
+                        1. {t(locale, 'registerStep1Title')}
+                      </button>
+                      <span className="text-[var(--sv-border-strong)]" aria-hidden="true">
+                        /
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (regStep === 1) handleNextRegStep();
+                        }}
+                        className={`font-semibold transition-colors cursor-pointer ${
+                          regStep === 2
+                            ? 'text-[var(--sv-accent-text)]'
+                            : 'text-[var(--sv-text-subtle)] hover:text-[var(--sv-text)]'
+                        }`}
+                      >
+                        2. {t(locale, 'registerStep2Title')}
+                      </button>
                     </div>
-                    <div className="grid sm:grid-cols-2 gap-4">
-                      <FormField label={t(locale, 'companyNameArLabel')}>
-                        <input
-                          className={inputClass}
-                          required
-                          value={companyNameAr}
-                          onChange={(e) => setCompanyNameAr(e.target.value)}
-                        />
-                      </FormField>
-                      <FormField label={t(locale, 'companyNameEnLabel')}>
-                        <input
-                          className={inputClass}
-                          value={companyNameEn}
-                          onChange={(e) => setCompanyNameEn(e.target.value)}
-                          dir="ltr"
-                        />
-                      </FormField>
-                      <FormField label={t(locale, 'slugLabel')} hint={t(locale, 'slugHint')}>
-                        <input
-                          className={`${inputClass} font-mono`}
-                          required
-                          dir="ltr"
-                          placeholder="my-express-co"
-                          value={slug}
-                          onChange={(e) => setSlug(e.target.value.toLowerCase())}
-                        />
-                      </FormField>
-                      <FormField label={t(locale, 'cityLabel')}>
-                        <input
-                          className={inputClass}
-                          required
-                          value={city}
-                          onChange={(e) => setCity(e.target.value)}
-                        />
-                      </FormField>
-                      <FormField label={t(locale, 'countryLabel')}>
-                        <input
-                          className={`${inputClass} font-mono uppercase`}
-                          required
-                          maxLength={2}
-                          dir="ltr"
-                          value={countryCode}
-                          onChange={(e) => setCountryCode(e.target.value.toUpperCase())}
-                        />
-                      </FormField>
-                      <FormField label={t(locale, 'currencyLabel')}>
-                        <input
-                          className={`${inputClass} font-mono uppercase`}
-                          required
-                          maxLength={3}
-                          dir="ltr"
-                          value={currencyCode}
-                          onChange={(e) => setCurrencyCode(e.target.value.toUpperCase())}
-                        />
-                      </FormField>
+                    <div className="h-1 w-full bg-[var(--sv-border-subtle)] rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[var(--sv-accent)] rounded-full transition-all duration-200"
+                        style={{ width: regStep === 1 ? '50%' : '100%' }}
+                      />
                     </div>
                   </div>
 
-                  <div className="pt-5 border-t border-[var(--sv-border-subtle)] space-y-3.5">
-                    <div className="text-xs font-semibold text-[var(--sv-text-secondary)]">
-                      {t(locale, 'registerCompanySectionAdmin')}
-                    </div>
-                    <div className="grid sm:grid-cols-2 gap-4">
-                      <FormField label={t(locale, 'adminNameLabel')}>
-                        <input
-                          className={inputClass}
-                          required
-                          value={adminName}
-                          onChange={(e) => setAdminName(e.target.value)}
-                        />
-                      </FormField>
-                      <FormField label={t(locale, 'phoneLabel')}>
-                        <input
-                          className={`${inputClass} font-mono`}
-                          required
-                          dir="ltr"
-                          value={adminPhone}
-                          onChange={(e) => setAdminPhone(e.target.value)}
-                        />
-                      </FormField>
-                      <FormField label={t(locale, 'adminEmailLabel')}>
-                        <div className="relative" dir="ltr">
-                          <AppIcon
-                            name="mail"
-                            variant="table"
-                            className="absolute top-1/2 -translate-y-1/2 start-3 text-[var(--sv-text-subtle)] pointer-events-none"
-                          />
-                          <input
-                            type="email"
-                            className={`${inputClass} ps-9`}
+                  {regStep === 1 ? (
+                    <div className="space-y-4 sv-animate-view">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <FormField label={t(locale, 'companyNameArLabel')}>
+                          <IconInput
+                            icon="companies"
+                            dir="rtl"
                             required
-                            placeholder={t(locale, 'emailPlaceholder')}
-                            value={adminEmail}
-                            onChange={(e) => setAdminEmail(e.target.value)}
+                            value={companyNameAr}
+                            onChange={setCompanyNameAr}
                           />
-                        </div>
+                        </FormField>
+                        <FormField label={t(locale, 'companyNameEnLabel')}>
+                          <IconInput
+                            icon="companies"
+                            dir="ltr"
+                            placeholder="My Express Co"
+                            value={companyNameEn}
+                            onChange={(next) => {
+                              setCompanyNameEn(next);
+                              if (!slugTouched) {
+                                setSlug(slugifyCompanyName(next));
+                              }
+                            }}
+                          />
+                        </FormField>
+                        <FormField label={t(locale, 'slugLabel')} hint={t(locale, 'slugHint')}>
+                          <input
+                            className={`${inputClass} font-mono`}
+                            required
+                            dir="ltr"
+                            placeholder="my-express-co"
+                            value={slug}
+                            onChange={(e) => {
+                              setSlugTouched(true);
+                              setSlug(e.target.value.toLowerCase());
+                            }}
+                          />
+                        </FormField>
+                        <FormField label={t(locale, 'cityLabel')}>
+                          <IconInput
+                            icon="mapPin"
+                            dir={isRtl ? 'rtl' : 'ltr'}
+                            required
+                            value={city}
+                            onChange={setCity}
+                          />
+                        </FormField>
+                        <FormField label={t(locale, 'countryLabel')}>
+                          <input
+                            className={`${inputClass} font-mono uppercase`}
+                            required
+                            maxLength={2}
+                            dir="ltr"
+                            value={countryCode}
+                            onChange={(e) => setCountryCode(e.target.value.toUpperCase())}
+                          />
+                        </FormField>
+                        <FormField label={t(locale, 'currencyLabel')}>
+                          <input
+                            className={`${inputClass} font-mono uppercase`}
+                            required
+                            maxLength={3}
+                            dir="ltr"
+                            value={currencyCode}
+                            onChange={(e) => setCurrencyCode(e.target.value.toUpperCase())}
+                          />
+                        </FormField>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleNextRegStep}
+                        className={`${primaryBtnClass} w-full h-11`}
+                      >
+                        <span>{t(locale, 'registerStepNext')}</span>
+                        <AppIcon name={isRtl ? 'arrowLeft' : 'arrowRight'} variant="action" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-4 sv-animate-view">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--sv-border-subtle)] text-xs text-[var(--sv-text-subtle)]">
+                        <span className="truncate">
+                          <span className="font-medium text-[var(--sv-text-muted)]">
+                            {t(locale, 'registerSummaryLabel')}
+                          </span>{' '}
+                          {companyNameAr} · <span className="font-mono">{slug}</span> · {city}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setRegStep(1)}
+                          className="font-semibold text-[var(--sv-accent-text)] hover:underline cursor-pointer shrink-0"
+                        >
+                          {t(locale, 'edit')}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <FormField label={t(locale, 'adminNameLabel')}>
+                          <IconInput
+                            icon="user"
+                            dir={isRtl ? 'rtl' : 'ltr'}
+                            required
+                            value={adminName}
+                            onChange={setAdminName}
+                          />
+                        </FormField>
+                        <FormField label={t(locale, 'phoneLabel')}>
+                          <IconInput
+                            icon="phone"
+                            type="tel"
+                            dir="ltr"
+                            required
+                            className="font-mono"
+                            value={adminPhone}
+                            onChange={setAdminPhone}
+                          />
+                        </FormField>
+                      </div>
+
+                      <FormField label={t(locale, 'adminEmailLabel')}>
+                        <IconInput
+                          icon="mail"
+                          type="email"
+                          dir="ltr"
+                          required
+                          autoComplete="email"
+                          placeholder={t(locale, 'emailPlaceholder')}
+                          value={adminEmail}
+                          onChange={setAdminEmail}
+                        />
                       </FormField>
+
                       <FormField
                         label={t(locale, 'adminPasswordLabel')}
                         hint={t(locale, 'passwordHint')}
@@ -613,36 +874,50 @@ export function AuthView({
                           locale={locale}
                           required
                           minLength={10}
+                          autoComplete="new-password"
+                          showStrength
                           value={adminPassword}
                           onChange={setAdminPassword}
                         />
                       </FormField>
+
+                      <FormField label={t(locale, 'notesLabel')}>
+                        <textarea
+                          className={textareaClass}
+                          rows={2}
+                          value={notes}
+                          onChange={(e) => setNotes(e.target.value)}
+                        />
+                      </FormField>
+
+                      <div className="flex flex-col-reverse sm:flex-row gap-2.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setRegStep(1)}
+                          className={`${secondaryBtnClass} sm:w-auto h-11`}
+                        >
+                          <AppIcon name={isRtl ? 'arrowRight' : 'arrowLeft'} variant="table" />
+                          <span>{t(locale, 'registerStepBack')}</span>
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={loading}
+                          className={`${primaryBtnClass} flex-1 h-11`}
+                        >
+                          {loading ? (
+                            <span className="w-4 h-4 rounded-full border-2 border-current/30 border-t-current animate-spin" />
+                          ) : (
+                            <AppIcon name="requests" variant="action" />
+                          )}
+                          <span>
+                            {loading ? t(locale, 'creating') : t(locale, 'submitRegistration')}
+                          </span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  )}
 
-                  <FormField label={t(locale, 'notesLabel')}>
-                    <textarea
-                      className={textareaClass}
-                      rows={2}
-                      value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
-                    />
-                  </FormField>
-
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className={`${primaryBtnClass} w-full h-11`}
-                  >
-                    {loading ? (
-                      <span className="w-4 h-4 rounded-full border-2 border-current/30 border-t-current animate-spin" />
-                    ) : (
-                      <AppIcon name="requests" variant="action" />
-                    )}
-                    <span>{loading ? t(locale, 'creating') : t(locale, 'submitRegistration')}</span>
-                  </button>
-
-                  <p className="text-center text-xs text-[var(--sv-text-subtle)]">
+                  <p className="text-center text-xs text-[var(--sv-text-subtle)] pt-1">
                     {t(locale, 'haveAccountPrompt')}{' '}
                     <button
                       type="button"
@@ -656,6 +931,15 @@ export function AuthView({
               )
             ) : showOwnerSetup ? (
               <form onSubmit={handleOwnerSetup} className="space-y-4">
+                <button
+                  type="button"
+                  onClick={() => switchMode('tenant_login')}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--sv-text-muted)] hover:text-[var(--sv-text)] transition-colors cursor-pointer"
+                >
+                  <AppIcon name={isRtl ? 'arrowRight' : 'arrowLeft'} variant="inline" />
+                  <span>{t(locale, 'backToLogin')}</span>
+                </button>
+
                 <AlertBanner
                   tone="warning"
                   message={
@@ -666,35 +950,33 @@ export function AuthView({
                 />
 
                 <FormField label={t(locale, 'fullNameLabel')}>
-                  <input
-                    className={inputClass}
+                  <IconInput
+                    icon="user"
+                    dir={isRtl ? 'rtl' : 'ltr'}
                     required
                     value={ownerName}
-                    onChange={(e) => setOwnerName(e.target.value)}
+                    onChange={setOwnerName}
                   />
                 </FormField>
                 <FormField label={t(locale, 'emailLabel')}>
-                  <div className="relative" dir="ltr">
-                    <AppIcon
-                      name="mail"
-                      variant="table"
-                      className="absolute top-1/2 -translate-y-1/2 start-3 text-[var(--sv-text-subtle)] pointer-events-none"
-                    />
-                    <input
-                      type="email"
-                      className={`${inputClass} ps-9`}
-                      required
-                      placeholder={t(locale, 'emailPlaceholder')}
-                      value={ownerEmail}
-                      onChange={(e) => setOwnerEmail(e.target.value)}
-                    />
-                  </div>
+                  <IconInput
+                    icon="mail"
+                    type="email"
+                    dir="ltr"
+                    required
+                    autoComplete="email"
+                    placeholder={t(locale, 'emailPlaceholder')}
+                    value={ownerEmail}
+                    onChange={setOwnerEmail}
+                  />
                 </FormField>
                 <FormField label={t(locale, 'passwordLabel')} hint={t(locale, 'passwordHint')}>
                   <PasswordInput
                     locale={locale}
                     required
                     minLength={10}
+                    autoComplete="new-password"
+                    showStrength
                     value={ownerPassword}
                     onChange={setOwnerPassword}
                   />
@@ -725,29 +1007,35 @@ export function AuthView({
               </form>
             ) : showOwnerReset ? (
               <form onSubmit={handleOwnerReset} className="space-y-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOwnerResetOpen(false);
+                    setError(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--sv-text-muted)] hover:text-[var(--sv-text)] transition-colors cursor-pointer"
+                >
+                  <AppIcon name={isRtl ? 'arrowRight' : 'arrowLeft'} variant="inline" />
+                  <span>{t(locale, 'backToLogin')}</span>
+                </button>
+
                 {!bootstrap.passcodeRequired ? (
                   <AlertBanner tone="warning" message={t(locale, 'ownerResetUnavailableNote')} />
                 ) : null}
 
                 <FormField label={t(locale, 'emailLabel')}>
-                  <div className="relative" dir="ltr">
-                    <AppIcon
-                      name="mail"
-                      variant="table"
-                      className="absolute top-1/2 -translate-y-1/2 start-3 text-[var(--sv-text-subtle)] pointer-events-none"
-                    />
-                    <input
-                      type="email"
-                      className={`${inputClass} ps-9`}
-                      required
-                      autoFocus
-                      autoComplete="email"
-                      placeholder={t(locale, 'emailPlaceholder')}
-                      value={resetEmail}
-                      onChange={(e) => setResetEmail(e.target.value)}
-                      disabled={!bootstrap.passcodeRequired}
-                    />
-                  </div>
+                  <IconInput
+                    icon="mail"
+                    type="email"
+                    dir="ltr"
+                    required
+                    autoFocus
+                    autoComplete="email"
+                    placeholder={t(locale, 'emailPlaceholder')}
+                    value={resetEmail}
+                    onChange={setResetEmail}
+                    disabled={!bootstrap.passcodeRequired}
+                  />
                 </FormField>
 
                 <FormField label={t(locale, 'passcodeLabel')}>
@@ -767,6 +1055,7 @@ export function AuthView({
                     minLength={10}
                     disabled={!bootstrap.passcodeRequired}
                     autoComplete="new-password"
+                    showStrength
                     value={resetNewPassword}
                     onChange={setResetNewPassword}
                   />
@@ -786,43 +1075,43 @@ export function AuthView({
                     {loading ? t(locale, 'resettingPassword') : t(locale, 'resetPasswordButton')}
                   </span>
                 </button>
-
-                <p className="pt-1 text-center text-xs text-[var(--sv-text-subtle)]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOwnerResetOpen(false);
-                      setError(null);
-                    }}
-                    className="font-semibold text-[var(--sv-accent-text)] hover:underline cursor-pointer"
-                  >
-                    {t(locale, 'backToLogin')}
-                  </button>
-                </p>
               </form>
             ) : (
               <form onSubmit={handleLogin} className="space-y-4">
                 <FormField label={t(locale, 'emailLabel')}>
-                  <div className="relative" dir="ltr">
-                    <AppIcon
-                      name="mail"
-                      variant="table"
-                      className="absolute top-1/2 -translate-y-1/2 start-3 text-[var(--sv-text-subtle)] pointer-events-none"
-                    />
-                    <input
-                      type="email"
-                      className={`${inputClass} ps-9`}
-                      required
-                      autoFocus
-                      autoComplete="email"
-                      placeholder={t(locale, 'emailPlaceholder')}
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                    />
-                  </div>
+                  <IconInput
+                    icon="mail"
+                    type="email"
+                    dir="ltr"
+                    required
+                    autoFocus
+                    autoComplete="email"
+                    placeholder={t(locale, 'emailPlaceholder')}
+                    value={email}
+                    onChange={setEmail}
+                  />
                 </FormField>
 
-                <FormField label={t(locale, 'passwordLabel')}>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-[var(--sv-text-secondary)]">
+                      {t(locale, 'passwordLabel')}
+                    </label>
+                    {mode === 'platform_login' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetEmail(email);
+                          setError(null);
+                          setNotice(null);
+                          setOwnerResetOpen(true);
+                        }}
+                        className="text-xs font-medium text-[var(--sv-accent-text)] hover:underline cursor-pointer"
+                      >
+                        {t(locale, 'forgotPasswordLink')}
+                      </button>
+                    ) : null}
+                  </div>
                   <PasswordInput
                     locale={locale}
                     required
@@ -830,7 +1119,7 @@ export function AuthView({
                     value={password}
                     onChange={setPassword}
                   />
-                </FormField>
+                </div>
 
                 <button
                   type="submit"
@@ -856,49 +1145,32 @@ export function AuthView({
                       {t(locale, 'registerCompanyLink')}
                     </button>
                   </p>
-                ) : (
-                  <p className="pt-2 text-center text-xs text-[var(--sv-text-subtle)]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setResetEmail(email);
-                        setError(null);
-                        setNotice(null);
-                        setOwnerResetOpen(true);
-                      }}
-                      className="font-semibold text-[var(--sv-accent-text)] hover:underline cursor-pointer"
-                    >
-                      {t(locale, 'forgotPasswordLink')}
-                    </button>
-                  </p>
-                )}
+                ) : null}
               </form>
             )}
 
             {/* Quiet security assurance line */}
-            <div className="mt-8 pt-5 border-t border-[var(--sv-border-subtle)] flex items-center justify-center gap-2 text-xs text-[var(--sv-text-subtle)]">
+            <div className="mt-7 pt-5 border-t border-[var(--sv-border-subtle)] flex items-center justify-center gap-2 text-xs text-[var(--sv-text-subtle)] text-center">
               <AppIcon name="security" variant="inline" className="text-[var(--sv-accent-text)]" />
               <span>{t(locale, 'authSecurityNote')}</span>
             </div>
+          </div>
 
-            {/* Mobile security pillars summary below the fold so the form stays above the fold */}
-            <div className="lg:hidden mt-8 pt-6 border-t border-[var(--sv-border-subtle)] space-y-4">
-              {pillars.map((pillar) => (
-                <div key={pillar.title} className="flex items-start gap-3">
-                  <span className="mt-0.5 text-[var(--sv-accent-text)] shrink-0">
-                    <AppIcon name={pillar.icon} variant="table" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--sv-text)]">
-                      {pillar.title}
-                    </div>
-                    <p className="mt-0.5 text-xs text-[var(--sv-text-subtle)] leading-relaxed">
-                      {pillar.desc}
-                    </p>
-                  </div>
+          {/* Mobile security pillars below the fold so the login form stays prominent */}
+          <div className="lg:hidden mt-6 px-1 space-y-3.5 max-w-[540px] w-full mx-auto">
+            {pillars.map((pillar) => (
+              <div key={pillar.title} className="flex items-start gap-3">
+                <span className="mt-0.5 text-[var(--sv-accent-text)] shrink-0">
+                  <AppIcon name={pillar.icon} variant="table" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--sv-text)]">{pillar.title}</div>
+                  <p className="mt-0.5 text-xs text-[var(--sv-text-subtle)] leading-relaxed">
+                    {pillar.desc}
+                  </p>
                 </div>
-              ))}
-            </div>
+              </div>
+            ))}
           </div>
         </main>
       </div>
