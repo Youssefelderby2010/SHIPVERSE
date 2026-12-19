@@ -243,18 +243,32 @@ export async function getTenantOverview(
             [tenantId],
           )
           .catch(() => ({ count: 0 })),
-    db
-      .first<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM merchants WHERE tenant_id = ? AND deleted_at IS NULL`,
-        [tenantId],
-      )
-      .catch(() => ({ count: 0 })),
-    db
-      .first<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM complaints WHERE tenant_id = ? AND status IN ('open', 'investigating')`,
-        [tenantId],
-      )
-      .catch(() => ({ count: 0 })),
+    scopedBranchId
+      ? db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM merchants WHERE tenant_id = ? AND (branch_id = ? OR branch_id IS NULL) AND deleted_at IS NULL`,
+            [tenantId, scopedBranchId],
+          )
+          .catch(() => ({ count: 0 }))
+      : db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM merchants WHERE tenant_id = ? AND deleted_at IS NULL`,
+            [tenantId],
+          )
+          .catch(() => ({ count: 0 })),
+    scopedBranchId
+      ? db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM complaints WHERE tenant_id = ? AND branch_id = ? AND status IN ('open', 'investigating')`,
+            [tenantId, scopedBranchId],
+          )
+          .catch(() => ({ count: 0 }))
+      : db
+          .first<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM complaints WHERE tenant_id = ? AND status IN ('open', 'investigating')`,
+            [tenantId],
+          )
+          .catch(() => ({ count: 0 })),
     db
       .first<{ count: number }>(
         `SELECT COUNT(*) AS count FROM notifications WHERE tenant_id = ? AND (user_id IS NULL OR user_id = ?) AND is_read = 0`,
@@ -1057,7 +1071,7 @@ export async function createTenantUser(
           sql: `INSERT INTO courier_user_links (tenant_id, user_id, courier_id, created_at)
                 SELECT ?, ?, ?, ?
                 WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND tenant_id = ?)
-                  AND EXISTS (SELECT 1 FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL)`,
+                  AND EXISTS (SELECT 1 FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived')`,
           params: [
             auth.tenantId,
             userId,
@@ -1351,7 +1365,7 @@ export async function updateTenantUser(
         sql: `INSERT INTO courier_user_links (tenant_id, user_id, courier_id, created_at)
               SELECT ?, ?, ?, ?
               WHERE ${updatedRowGuard}
-                AND EXISTS (SELECT 1 FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL)`,
+                AND EXISTS (SELECT 1 FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived')`,
         params: [
           auth.tenantId,
           targetUserId,
@@ -1492,29 +1506,52 @@ export async function archiveTenantUser(
   }
 
   const now = new Date().toISOString();
-  await db.batch([
+  const archivedGuard = `EXISTS (
+    SELECT 1 FROM users
+    WHERE id = ? AND tenant_id = ? AND deleted_at = ?
+      ${scopedBranchId !== null ? 'AND branch_id = ?' : ''}
+  )`;
+  const archivedGuardParams = [
+    targetUserId,
+    auth.tenantId,
+    now,
+    ...(scopedBranchId !== null ? [scopedBranchId] : []),
+  ];
+  const results = await db.batch([
     {
       sql: `UPDATE users SET status = 'archived', deleted_at = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
-      params: [now, now, targetUserId, auth.tenantId],
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL
+              ${scopedBranchId !== null ? 'AND branch_id = ?' : ''}`,
+      params:
+        scopedBranchId !== null
+          ? [now, now, targetUserId, auth.tenantId, scopedBranchId]
+          : [now, now, targetUserId, auth.tenantId],
     },
     {
       sql: `UPDATE sessions SET revoked_at = ?
-            WHERE tenant_id = ? AND subject_type = 'tenant' AND subject_id = ? AND revoked_at IS NULL`,
-      params: [now, auth.tenantId, targetUserId],
+            WHERE tenant_id = ? AND subject_type = 'tenant' AND subject_id = ? AND revoked_at IS NULL
+              AND ${archivedGuard}`,
+      params: [now, auth.tenantId, targetUserId, ...archivedGuardParams],
     },
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: 'user.archived',
-      resourceType: 'user',
-      resourceId: targetUserId,
-      outcome: 'success',
-      ipAddress: meta.ipAddress,
-    }),
+    buildConditionalAuditStatement(
+      {
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'user.archived',
+        resourceType: 'user',
+        resourceId: targetUserId,
+        outcome: 'success',
+        ipAddress: meta.ipAddress,
+      },
+      archivedGuard,
+      archivedGuardParams,
+    ),
   ]);
+  if ((results[0]?.changes ?? 0) === 0) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found in your scope.');
+  }
 }
 
 export async function listCouriers(
@@ -1907,24 +1944,46 @@ export async function archiveCourier(
   }
 
   const now = new Date().toISOString();
-  await db.batch([
+  const archivedGuard = `EXISTS (
+    SELECT 1 FROM couriers
+    WHERE id = ? AND tenant_id = ? AND deleted_at = ?
+      ${scopedBranchId !== null ? 'AND branch_id = ?' : ''}
+  )`;
+  const archivedGuardParams = [
+    courierId,
+    auth.tenantId,
+    now,
+    ...(scopedBranchId !== null ? [scopedBranchId] : []),
+  ];
+  const results = await db.batch([
     {
       sql: `UPDATE couriers SET status = 'archived', deleted_at = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
-      params: [now, now, courierId, auth.tenantId],
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL
+              ${scopedBranchId !== null ? 'AND branch_id = ?' : ''}`,
+      params:
+        scopedBranchId !== null
+          ? [now, now, courierId, auth.tenantId, scopedBranchId]
+          : [now, now, courierId, auth.tenantId],
     },
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: 'courier.archived',
-      resourceType: 'courier',
-      resourceId: courierId,
-      outcome: 'success',
-      ipAddress: meta.ipAddress,
-    }),
+    buildConditionalAuditStatement(
+      {
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'courier.archived',
+        resourceType: 'courier',
+        resourceId: courierId,
+        outcome: 'success',
+        ipAddress: meta.ipAddress,
+      },
+      archivedGuard,
+      archivedGuardParams,
+    ),
   ]);
+  if ((results[0]?.changes ?? 0) === 0) {
+    throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your scope.');
+  }
 }
 
 export async function listTenantAuditLogs(

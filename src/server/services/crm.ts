@@ -51,6 +51,9 @@ export async function listMerchants(
   }
   params.push(limit, offset);
 
+  const countBranchSql = scopedBranchId ? 'AND s.branch_id = ?' : '';
+  const queryParams = scopedBranchId ? [scopedBranchId, ...params] : params;
+
   const rows = await db.all<{
     id: string;
     branch_id: string | null;
@@ -71,13 +74,13 @@ export async function listMerchants(
     `SELECT
        m.id, m.branch_id, b.name_ar AS branch_name_ar, m.code, m.name, m.contact_name,
        m.phone, m.email, m.city, m.address, m.notes, m.status, m.created_at, m.updated_at,
-       (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = m.tenant_id AND s.merchant_id = m.id AND s.deleted_at IS NULL) AS shipment_count
+       (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = m.tenant_id AND s.merchant_id = m.id ${countBranchSql} AND s.deleted_at IS NULL) AS shipment_count
      FROM merchants m
      LEFT JOIN branches b ON b.id = m.branch_id AND b.tenant_id = m.tenant_id
      WHERE ${whereParts.join(' AND ')}
      ORDER BY m.created_at DESC
      LIMIT ? OFFSET ?`,
-    params,
+    queryParams,
   );
 
   return rows.map((r) => ({
@@ -201,10 +204,7 @@ export async function updateMerchant(
     `SELECT id, branch_id FROM merchants WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
     [merchantId, auth.tenantId],
   );
-  if (
-    !existing ||
-    (scopedBranchId && existing.branch_id !== null && existing.branch_id !== scopedBranchId)
-  ) {
+  if (!existing || (scopedBranchId && existing.branch_id !== scopedBranchId)) {
     throw new AppError(404, 'MERCHANT_NOT_FOUND', 'Merchant not found in your company.');
   }
 
@@ -221,13 +221,11 @@ export async function updateMerchant(
   }
 
   const now = new Date().toISOString();
-  await db.batch([
-    {
-      sql: `UPDATE merchants
-            SET branch_id = ?, name = ?, contact_name = ?, phone = ?, email = ?,
-                city = ?, address = ?, notes = ?, status = COALESCE(?, status), updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
-      params: [
+  const updateWhere = scopedBranchId
+    ? `WHERE id = ? AND tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`
+    : `WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`;
+  const updateParams = scopedBranchId
+    ? [
         effectiveBranchId,
         input.name,
         input.contactName ?? null,
@@ -240,21 +238,66 @@ export async function updateMerchant(
         now,
         merchantId,
         auth.tenantId,
+        scopedBranchId,
+      ]
+    : [
+        effectiveBranchId,
+        input.name,
+        input.contactName ?? null,
+        input.phone,
+        input.email || null,
+        input.city,
+        input.address ?? null,
+        input.notes ?? null,
+        input.status ?? null,
+        now,
+        merchantId,
+        auth.tenantId,
+      ];
+  const updatedAudit = buildAuditStatement({
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: 'merchant.updated',
+    resourceType: 'merchant',
+    resourceId: merchantId,
+    outcome: 'success',
+    metadata: { status: input.status ?? null },
+    ipAddress: meta.ipAddress,
+  });
+  const results = await db.batch([
+    {
+      sql: `UPDATE merchants
+            SET branch_id = ?, name = ?, contact_name = ?, phone = ?, email = ?,
+                city = ?, address = ?, notes = ?, status = COALESCE(?, status), updated_at = ?
+            ${updateWhere}`,
+      params: updateParams,
+    },
+    {
+      sql: `INSERT INTO audit_logs (
+              id, tenant_id, actor_type, actor_id, actor_email,
+              action, resource_type, resource_id, outcome,
+              metadata_json, ip_address, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM merchants
+              WHERE id = ? AND tenant_id = ? AND updated_at = ? AND deleted_at IS NULL
+                ${scopedBranchId ? 'AND branch_id = ?' : ''}
+            )`,
+      params: [
+        ...updatedAudit.params,
+        merchantId,
+        auth.tenantId,
+        now,
+        ...(scopedBranchId ? [scopedBranchId] : []),
       ],
     },
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: 'merchant.updated',
-      resourceType: 'merchant',
-      resourceId: merchantId,
-      outcome: 'success',
-      metadata: { status: input.status ?? null },
-      ipAddress: meta.ipAddress,
-    }),
   ]);
+  if ((results[0]?.changes ?? 0) === 0) {
+    throw new AppError(404, 'MERCHANT_NOT_FOUND', 'Merchant not found in your scope.');
+  }
 }
 
 export async function archiveMerchant(
@@ -264,33 +307,61 @@ export async function archiveMerchant(
   meta: RequestMeta,
 ): Promise<void> {
   assertPermission(auth, 'merchants.write');
-  const existing = await db.first<{ id: string }>(
-    `SELECT id FROM merchants WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+  const scopedBranchId = getScopedBranchId(auth);
+
+  const existing = await db.first<{ id: string; branch_id: string | null }>(
+    `SELECT id, branch_id FROM merchants WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
     [merchantId, auth.tenantId],
   );
-  if (!existing) {
+  if (!existing || (scopedBranchId && existing.branch_id !== scopedBranchId)) {
     throw new AppError(404, 'MERCHANT_NOT_FOUND', 'Merchant not found in your company.');
   }
 
   const now = new Date().toISOString();
-  await db.batch([
+  const archiveAudit = buildAuditStatement({
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: 'merchant.archived',
+    resourceType: 'merchant',
+    resourceId: merchantId,
+    outcome: 'success',
+    ipAddress: meta.ipAddress,
+  });
+  const results = await db.batch([
     {
       sql: `UPDATE merchants SET status = 'archived', deleted_at = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
-      params: [now, now, merchantId, auth.tenantId],
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL
+              ${scopedBranchId ? 'AND branch_id = ?' : ''}`,
+      params: scopedBranchId
+        ? [now, now, merchantId, auth.tenantId, scopedBranchId]
+        : [now, now, merchantId, auth.tenantId],
     },
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: 'merchant.archived',
-      resourceType: 'merchant',
-      resourceId: merchantId,
-      outcome: 'success',
-      ipAddress: meta.ipAddress,
-    }),
+    {
+      sql: `INSERT INTO audit_logs (
+              id, tenant_id, actor_type, actor_id, actor_email,
+              action, resource_type, resource_id, outcome,
+              metadata_json, ip_address, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM merchants
+              WHERE id = ? AND tenant_id = ? AND deleted_at = ?
+                ${scopedBranchId ? 'AND branch_id = ?' : ''}
+            )`,
+      params: [
+        ...archiveAudit.params,
+        merchantId,
+        auth.tenantId,
+        now,
+        ...(scopedBranchId ? [scopedBranchId] : []),
+      ],
+    },
   ]);
+  if ((results[0]?.changes ?? 0) === 0) {
+    throw new AppError(404, 'MERCHANT_NOT_FOUND', 'Merchant not found in your scope.');
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +374,7 @@ export async function listCustomers(
   options: { search?: string | null; limit?: number; offset?: number } = {},
 ): Promise<CustomerDTO[]> {
   assertPermission(auth, 'customers.read');
+  const scopedBranchId = getScopedBranchId(auth);
   const limit = options.limit ?? 100;
   const offset = options.offset ?? 0;
 
@@ -315,6 +387,9 @@ export async function listCustomers(
     params.push(pattern, pattern, pattern);
   }
   params.push(limit, offset);
+
+  const countBranchSql = scopedBranchId ? 'AND s.branch_id = ?' : '';
+  const queryParams = scopedBranchId ? [scopedBranchId, ...params] : params;
 
   const rows = await db.all<{
     id: string;
@@ -333,12 +408,12 @@ export async function listCustomers(
     `SELECT
        c.id, c.full_name, c.phone, c.email, c.city, c.district, c.address, c.notes, c.status,
        c.created_at, c.updated_at,
-       (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.customer_id = c.id AND s.deleted_at IS NULL) AS shipment_count
+       (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.customer_id = c.id ${countBranchSql} AND s.deleted_at IS NULL) AS shipment_count
      FROM customers c
      WHERE ${whereParts.join(' AND ')}
      ORDER BY c.created_at DESC
      LIMIT ? OFFSET ?`,
-    params,
+    queryParams,
   );
 
   return rows.map((r) => ({

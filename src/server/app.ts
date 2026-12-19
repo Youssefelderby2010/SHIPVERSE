@@ -26,6 +26,7 @@ import {
   updateTenantUserSchema,
 } from './security/validation.ts';
 import {
+  assertPermission,
   assertPlatformAuth,
   assertTenantAuth,
   bootstrapPrimaryOwner,
@@ -160,11 +161,19 @@ function jsonResponse(
   return new Response(JSON.stringify(payload), { status, headers });
 }
 
-function getRequestMeta(request: Request, trustedClientIp?: string | null): RequestMeta {
+function getRequestMeta(
+  request: Request,
+  options?: { trustedClientIp?: string | null; trustCfConnectingIp?: boolean },
+): RequestMeta {
   // Never trust client-spoofable leftmost X-Forwarded-For headers.
-  // Use runtime-provided trustedClientIp (Express req.ip) or Cloudflare Edge cf-connecting-ip only.
-  const cfIp = request.headers.get('cf-connecting-ip')?.trim() || null;
-  const candidate = (trustedClientIp?.trim() || cfIp || null)?.slice(0, 64) || null;
+  // - When a runtime provides trustedClientIp (Express req.ip), use only that and never fall back to cf-connecting-ip.
+  // - Read Cloudflare Edge cf-connecting-ip only when explicitly enabled (Workers) or when no Express trustedClientIp option is supplied.
+  const hasTrustedOption = options !== undefined && 'trustedClientIp' in options;
+  const allowCfIp =
+    options?.trustCfConnectingIp === true ||
+    (!hasTrustedOption && options?.trustCfConnectingIp !== false);
+  const cfIp = allowCfIp ? request.headers.get('cf-connecting-ip')?.trim() || null : null;
+  const candidate = (options?.trustedClientIp?.trim() || cfIp || null)?.slice(0, 64) || null;
   const userAgent = request.headers.get('user-agent')?.slice(0, 240) ?? null;
   return { ipAddress: candidate, userAgent };
 }
@@ -230,12 +239,12 @@ export async function handleApiRequest(
   request: Request,
   db: DatabaseAdapter,
   env: ServerEnv,
-  options?: { trustedClientIp?: string | null },
+  options?: { trustedClientIp?: string | null; trustCfConnectingIp?: boolean },
 ): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const method = request.method.toUpperCase();
-  const meta = getRequestMeta(request, options?.trustedClientIp);
+  const meta = getRequestMeta(request, options);
   const isHttps = isRequestHttps(request);
   const respond = (payload: unknown, status = 200, extraHeaders?: Record<string, string>) =>
     jsonResponse(payload, status, extraHeaders, isHttps);
@@ -555,6 +564,7 @@ export async function handleApiRequest(
         return respond(created, 201);
       }
       if (path === '/api/tenant/pricing-rules/quote' && method === 'POST') {
+        assertPermission(tenantAuth, 'pricing.read');
         const body = parseOrThrow(pricingQuoteSchema, await readJsonBody(request));
         const quote = await calculateShipmentQuote(
           db,

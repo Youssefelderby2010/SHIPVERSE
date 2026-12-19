@@ -239,6 +239,30 @@ export async function updateReturnStatus(
   }
 
   const now = new Date().toISOString();
+  const returnAudit = buildAuditStatement({
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: `return.${input.status}`,
+    resourceType: 'return',
+    resourceId: returnId,
+    outcome: 'success',
+    metadata: { from: existing.status, to: input.status },
+    ipAddress: meta.ipAddress,
+  });
+  const returnUpdatedGuard = `EXISTS (
+    SELECT 1 FROM shipment_returns
+    WHERE id = ? AND tenant_id = ? AND status = ? AND updated_at = ?
+      ${scopedBranchId ? 'AND branch_id = ?' : ''}
+  )`;
+  const returnUpdatedGuardParams = [
+    returnId,
+    auth.tenantId,
+    input.status,
+    now,
+    ...(scopedBranchId ? [scopedBranchId] : []),
+  ];
   const stmts: Array<{ sql: string; params: ReadonlyArray<string | number | null> }> = [
     {
       sql: `UPDATE shipment_returns
@@ -247,7 +271,8 @@ export async function updateReturnStatus(
                 resolved_by = CASE WHEN ? IN ('completed', 'rejected') THEN ? ELSE resolved_by END,
                 completed_at = CASE WHEN ? IN ('completed', 'rejected') THEN ? ELSE completed_at END,
                 updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND status = ?`,
+            WHERE id = ? AND tenant_id = ? AND status = ?
+              ${scopedBranchId ? 'AND branch_id = ?' : ''}`,
       params: [
         input.status,
         input.notes ?? null,
@@ -259,32 +284,47 @@ export async function updateReturnStatus(
         returnId,
         auth.tenantId,
         existing.status,
+        ...(scopedBranchId ? [scopedBranchId] : []),
       ],
     },
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: `return.${input.status}`,
-      resourceType: 'return',
-      resourceId: returnId,
-      outcome: 'success',
-      metadata: { from: existing.status, to: input.status },
-      ipAddress: meta.ipAddress,
-    }),
+    {
+      sql: `INSERT INTO audit_logs (
+              id, tenant_id, actor_type, actor_id, actor_email,
+              action, resource_type, resource_id, outcome,
+              metadata_json, ip_address, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE ${returnUpdatedGuard}`,
+      params: [...returnAudit.params, ...returnUpdatedGuardParams],
+    },
   ];
 
   if (input.status === 'completed') {
     stmts.push({
       sql: `UPDATE shipments
             SET status = 'returned', updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND status IN ('return_requested', 'delivery_failed', 'out_for_delivery', 'in_transit', 'picked_up')`,
-      params: [now, existing.shipment_id, auth.tenantId],
+            WHERE id = ? AND tenant_id = ?
+              ${scopedBranchId ? 'AND branch_id = ?' : ''}
+              AND status IN ('return_requested', 'delivery_failed', 'out_for_delivery', 'in_transit', 'picked_up')
+              AND ${returnUpdatedGuard}`,
+      params: [
+        now,
+        existing.shipment_id,
+        auth.tenantId,
+        ...(scopedBranchId ? [scopedBranchId] : []),
+        ...returnUpdatedGuardParams,
+      ],
     });
   }
 
-  await db.batch(stmts);
+  const results = await db.batch(stmts);
+  if ((results[0]?.changes ?? 0) === 0) {
+    throw new AppError(
+      409,
+      'RETURN_UPDATE_CONFLICT',
+      'Return status changed concurrently or is outside your scope.',
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -302,7 +342,7 @@ export async function listComplaints(
   const whereParts = [`cmp.tenant_id = ?`];
   const params: string[] = [auth.tenantId];
   if (scopedBranchId) {
-    whereParts.push(`(cmp.branch_id = ? OR cmp.branch_id IS NULL)`);
+    whereParts.push(`cmp.branch_id = ?`);
     params.push(scopedBranchId);
   }
   if (statusFilter && statusFilter in COMPLAINT_TRANSITIONS) {
@@ -385,6 +425,16 @@ export async function createComplaint(
   const scopedBranchId = getScopedBranchId(auth);
 
   let effectiveBranchId = scopedBranchId ?? (input.branchId || null);
+  if (!scopedBranchId && effectiveBranchId) {
+    const branch = await db.first<{ id: string }>(
+      `SELECT id FROM branches WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+      [effectiveBranchId, auth.tenantId],
+    );
+    if (!branch) {
+      throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+    }
+  }
+
   const shipmentId = input.shipmentId || null;
   if (shipmentId) {
     const shp = await db.first<{ id: string; branch_id: string }>(
@@ -395,6 +445,31 @@ export async function createComplaint(
       throw new AppError(404, 'SHIPMENT_NOT_FOUND', 'Shipment not found in your company.');
     }
     effectiveBranchId = shp.branch_id;
+  }
+
+  const customerId = input.customerId || null;
+  if (customerId) {
+    const customer = await db.first<{ id: string }>(
+      `SELECT id FROM customers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      [customerId, auth.tenantId],
+    );
+    if (!customer) {
+      throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Customer not found in your company.');
+    }
+  }
+
+  const merchantId = input.merchantId || null;
+  if (merchantId) {
+    const merchant = await db.first<{ id: string; branch_id: string | null }>(
+      `SELECT id, branch_id FROM merchants WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      [merchantId, auth.tenantId],
+    );
+    if (
+      !merchant ||
+      (scopedBranchId && merchant.branch_id !== null && merchant.branch_id !== scopedBranchId)
+    ) {
+      throw new AppError(404, 'MERCHANT_NOT_FOUND', 'Merchant not found in your company.');
+    }
   }
 
   const id = generateId('cmp');
@@ -413,8 +488,8 @@ export async function createComplaint(
         effectiveBranchId,
         ticketCode,
         shipmentId,
-        input.customerId || null,
-        input.merchantId || null,
+        customerId,
+        merchantId,
         input.category,
         input.priority,
         input.subject,
@@ -474,10 +549,7 @@ export async function updateComplaint(
     complaintId,
     auth.tenantId,
   ]);
-  if (
-    !existing ||
-    (scopedBranchId && existing.branch_id !== null && existing.branch_id !== scopedBranchId)
-  ) {
+  if (!existing || (scopedBranchId && existing.branch_id !== scopedBranchId)) {
     throw new AppError(404, 'COMPLAINT_NOT_FOUND', 'Complaint not found.');
   }
 
@@ -492,8 +564,32 @@ export async function updateComplaint(
     }
   }
 
+  const assignedTo = input.assignedTo || null;
+  if (assignedTo) {
+    const assignee = await db.first<{ id: string; branch_id: string | null }>(
+      `SELECT id, branch_id FROM users
+       WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+      [assignedTo, auth.tenantId],
+    );
+    if (!assignee || (scopedBranchId && assignee.branch_id !== scopedBranchId)) {
+      throw new AppError(404, 'ASSIGNEE_NOT_FOUND', 'Assigned user not found in your scope.');
+    }
+  }
+
   const now = new Date().toISOString();
-  await db.batch([
+  const auditStmt = buildAuditStatement({
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: 'complaint.updated',
+    resourceType: 'complaint',
+    resourceId: complaintId,
+    outcome: 'success',
+    metadata: { status: input.status, priority: input.priority ?? null },
+    ipAddress: meta.ipAddress,
+  });
+  const results = await db.batch([
     {
       sql: `UPDATE complaints
             SET status = ?,
@@ -502,30 +598,49 @@ export async function updateComplaint(
                 resolution_notes = COALESCE(?, resolution_notes),
                 resolved_at = CASE WHEN ? IN ('resolved', 'closed') THEN COALESCE(resolved_at, ?) ELSE NULL END,
                 updated_at = ?
-            WHERE id = ? AND tenant_id = ?`,
+            WHERE id = ? AND tenant_id = ? AND status = ?
+              ${scopedBranchId ? 'AND branch_id = ?' : ''}`,
       params: [
         input.status,
         input.priority ?? null,
-        input.assignedTo ?? null,
+        assignedTo,
         input.resolutionNotes ?? null,
         input.status,
         now,
         now,
         complaintId,
         auth.tenantId,
+        existing.status,
+        ...(scopedBranchId ? [scopedBranchId] : []),
       ],
     },
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: 'complaint.updated',
-      resourceType: 'complaint',
-      resourceId: complaintId,
-      outcome: 'success',
-      metadata: { status: input.status, priority: input.priority ?? null },
-      ipAddress: meta.ipAddress,
-    }),
+    {
+      sql: `INSERT INTO audit_logs (
+              id, tenant_id, actor_type, actor_id, actor_email,
+              action, resource_type, resource_id, outcome,
+              metadata_json, ip_address, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM complaints
+              WHERE id = ? AND tenant_id = ? AND status = ? AND updated_at = ?
+                ${scopedBranchId ? 'AND branch_id = ?' : ''}
+            )`,
+      params: [
+        ...auditStmt.params,
+        complaintId,
+        auth.tenantId,
+        input.status,
+        now,
+        ...(scopedBranchId ? [scopedBranchId] : []),
+      ],
+    },
   ]);
+  if ((results[0]?.changes ?? 0) === 0) {
+    throw new AppError(
+      409,
+      'COMPLAINT_UPDATE_CONFLICT',
+      'Complaint changed concurrently or is outside your scope.',
+    );
+  }
 }

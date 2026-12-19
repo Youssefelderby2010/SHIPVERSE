@@ -118,15 +118,25 @@ export async function getReportsSummary(
       settled_cents: number;
     }>(
       `SELECT c.id AS courier_id, c.full_name AS courier_name,
-                (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.assigned_courier_id = c.id AND s.deleted_at IS NULL) AS assigned_shipments,
-                (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.assigned_courier_id = c.id AND s.status = 'delivered' AND s.deleted_at IS NULL) AS delivered_shipments,
-                (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.assigned_courier_id = c.id AND s.status = 'delivery_failed' AND s.deleted_at IS NULL) AS failed_shipments,
-                (SELECT COALESCE(SUM(col.total_collected_cents), 0) FROM collections col WHERE col.tenant_id = c.tenant_id AND col.courier_id = c.id AND col.status = 'collected') AS unsettled_cents,
-                (SELECT COALESCE(SUM(col.total_collected_cents), 0) FROM collections col WHERE col.tenant_id = c.tenant_id AND col.courier_id = c.id AND col.status = 'settled') AS settled_cents
+                (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.assigned_courier_id = c.id ${scopedBranchId ? 'AND s.branch_id = ?' : ''} AND s.deleted_at IS NULL) AS assigned_shipments,
+                (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.assigned_courier_id = c.id ${scopedBranchId ? 'AND s.branch_id = ?' : ''} AND s.status = 'delivered' AND s.deleted_at IS NULL) AS delivered_shipments,
+                (SELECT COUNT(*) FROM shipments s WHERE s.tenant_id = c.tenant_id AND s.assigned_courier_id = c.id ${scopedBranchId ? 'AND s.branch_id = ?' : ''} AND s.status = 'delivery_failed' AND s.deleted_at IS NULL) AS failed_shipments,
+                (SELECT COALESCE(SUM(col.total_collected_cents), 0) FROM collections col WHERE col.tenant_id = c.tenant_id AND col.courier_id = c.id ${scopedBranchId ? 'AND col.branch_id = ?' : ''} AND col.status = 'collected') AS unsettled_cents,
+                (SELECT COALESCE(SUM(col.total_collected_cents), 0) FROM collections col WHERE col.tenant_id = c.tenant_id AND col.courier_id = c.id ${scopedBranchId ? 'AND col.branch_id = ?' : ''} AND col.status = 'settled') AS settled_cents
          FROM couriers c
          WHERE c.tenant_id = ? AND c.deleted_at IS NULL ${scopedBranchId ? 'AND c.branch_id = ?' : ''}
          ORDER BY delivered_shipments DESC, c.full_name ASC`,
-      scopedBranchId ? [auth.tenantId, scopedBranchId] : [auth.tenantId],
+      scopedBranchId
+        ? [
+            scopedBranchId,
+            scopedBranchId,
+            scopedBranchId,
+            scopedBranchId,
+            scopedBranchId,
+            auth.tenantId,
+            scopedBranchId,
+          ]
+        : [auth.tenantId],
     ),
     db.all<{ date: string; created: number; delivered: number }>(
       `SELECT substr(s.created_at, 1, 10) AS date,
@@ -141,7 +151,7 @@ export async function getReportsSummary(
     ),
     db.first<{ count: number }>(
       `SELECT COUNT(*) AS count FROM complaints
-         WHERE tenant_id = ? AND status IN ('open', 'investigating') ${scopedBranchId ? 'AND (branch_id = ? OR branch_id IS NULL)' : ''}`,
+         WHERE tenant_id = ? AND status IN ('open', 'investigating') ${scopedBranchId ? 'AND branch_id = ?' : ''}`,
       scopedBranchId ? [auth.tenantId, scopedBranchId] : [auth.tenantId],
     ),
     db.first<{ count: number }>(

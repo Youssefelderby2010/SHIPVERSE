@@ -404,11 +404,14 @@ export async function createShipment(
 
   const merchantId = input.merchantId || null;
   if (merchantId) {
-    const merchant = await db.first<{ id: string }>(
-      `SELECT id FROM merchants WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    const merchant = await db.first<{ id: string; branch_id: string | null }>(
+      `SELECT id, branch_id FROM merchants WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
       [merchantId, auth.tenantId],
     );
-    if (!merchant) {
+    if (
+      !merchant ||
+      (scopedBranchId && merchant.branch_id !== null && merchant.branch_id !== scopedBranchId)
+    ) {
       throw new AppError(404, 'MERCHANT_NOT_FOUND', 'Merchant not found in your company.');
     }
   }
@@ -610,18 +613,65 @@ export async function assignShipmentToCourier(
   }
 
   const now = new Date().toISOString();
-  await db.batch([
+  const assignGuard = `EXISTS (
+    SELECT 1 FROM shipments
+    WHERE id = ? AND tenant_id = ? AND assigned_courier_id = ? AND updated_at = ?
+      ${scopedBranchId ? 'AND branch_id = ?' : ''}
+  )`;
+  const assignGuardParams = [
+    shipment.id,
+    auth.tenantId,
+    courier.id,
+    now,
+    ...(scopedBranchId ? [scopedBranchId] : []),
+  ];
+  const assignNotification = buildNotificationStatement({
+    tenantId: auth.tenantId,
+    courierId: courier.id,
+    type: 'shipment_assigned',
+    titleAr: 'تم إسناد شحنة لك',
+    titleEn: 'Shipment assigned to you',
+    bodyAr: `رقم التتبع: ${shipment.tracking_number} — ${shipment.recipient_city}`,
+    bodyEn: `Tracking: ${shipment.tracking_number} — ${shipment.recipient_city}`,
+    entityType: 'shipment',
+    entityId: shipment.id,
+  });
+  const assignAudit = buildAuditStatement({
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: 'shipment.assigned',
+    resourceType: 'shipment',
+    resourceId: shipment.id,
+    outcome: 'success',
+    metadata: { courierId: courier.id, trackingNumber: shipment.tracking_number },
+    ipAddress: meta.ipAddress,
+  });
+  const results = await db.batch([
     {
       sql: `UPDATE shipments
             SET assigned_courier_id = ?, assigned_at = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND status NOT IN ('delivered', 'returned', 'cancelled')`,
-      params: [courier.id, now, now, shipment.id, auth.tenantId],
+            WHERE id = ? AND tenant_id = ?
+              ${scopedBranchId ? 'AND branch_id = ?' : ''}
+              AND deleted_at IS NULL
+              AND status NOT IN ('delivered', 'returned', 'cancelled')`,
+      params: [
+        courier.id,
+        now,
+        now,
+        shipment.id,
+        auth.tenantId,
+        ...(scopedBranchId ? [scopedBranchId] : []),
+      ],
     },
     {
       sql: `INSERT INTO shipment_events (
         id, tenant_id, shipment_id, event_type, status_from, status_to,
         location_city, actor_type, actor_id, actor_name, note, is_public, created_at
-      ) VALUES (?, ?, ?, 'courier_assigned', ?, ?, ?, 'tenant', ?, ?, ?, 0, ?)`,
+      )
+      SELECT ?, ?, ?, 'courier_assigned', ?, ?, ?, 'tenant', ?, ?, ?, 0, ?
+      WHERE ${assignGuard}`,
       params: [
         generateId('evt'),
         auth.tenantId,
@@ -633,32 +683,37 @@ export async function assignShipmentToCourier(
         auth.fullName,
         note || `Assigned to ${courier.full_name}`,
         now,
+        ...assignGuardParams,
       ],
     },
-    buildNotificationStatement({
-      tenantId: auth.tenantId,
-      courierId: courier.id,
-      type: 'shipment_assigned',
-      titleAr: 'تم إسناد شحنة لك',
-      titleEn: 'Shipment assigned to you',
-      bodyAr: `رقم التتبع: ${shipment.tracking_number} — ${shipment.recipient_city}`,
-      bodyEn: `Tracking: ${shipment.tracking_number} — ${shipment.recipient_city}`,
-      entityType: 'shipment',
-      entityId: shipment.id,
-    }),
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: 'shipment.assigned',
-      resourceType: 'shipment',
-      resourceId: shipment.id,
-      outcome: 'success',
-      metadata: { courierId: courier.id, trackingNumber: shipment.tracking_number },
-      ipAddress: meta.ipAddress,
-    }),
+    {
+      sql: `INSERT INTO notifications (
+              id, tenant_id, user_id, courier_id, type,
+              title_ar, title_en, body_ar, body_en,
+              entity_type, entity_id, is_read, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?
+            WHERE ${assignGuard}`,
+      params: [...assignNotification.params, ...assignGuardParams],
+    },
+    {
+      sql: `INSERT INTO audit_logs (
+              id, tenant_id, actor_type, actor_id, actor_email,
+              action, resource_type, resource_id, outcome,
+              metadata_json, ip_address, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE ${assignGuard}`,
+      params: [...assignAudit.params, ...assignGuardParams],
+    },
   ]);
+  if ((results[0]?.changes ?? 0) === 0) {
+    throw new AppError(
+      409,
+      'SHIPMENT_ASSIGN_CONFLICT',
+      'Shipment is finalized or outside your scope.',
+    );
+  }
 }
 
 export async function bulkDistributeShipments(
@@ -749,17 +804,53 @@ export async function bulkDistributeShipments(
     loadMap.set(target.id, (loadMap.get(target.id) ?? 0) + 1);
     assignments.push({ shipmentId: shp.id, courierId: target.id });
 
+    const itemGuard = `EXISTS (
+      SELECT 1 FROM shipments
+      WHERE id = ? AND tenant_id = ? AND assigned_courier_id = ? AND updated_at = ?
+        ${scopedBranchId ? 'AND branch_id = ?' : ''}
+    )`;
+    const itemGuardParams = [
+      shp.id,
+      auth.tenantId,
+      target.id,
+      now,
+      ...(scopedBranchId ? [scopedBranchId] : []),
+    ];
+    const itemNotification = buildNotificationStatement({
+      tenantId: auth.tenantId,
+      courierId: target.id,
+      type: 'shipment_assigned',
+      titleAr: 'تم إسناد شحنة لك',
+      titleEn: 'Shipment assigned to you',
+      bodyAr: `رقم التتبع: ${shp.tracking_number} — ${shp.recipient_city}`,
+      bodyEn: `Tracking: ${shp.tracking_number} — ${shp.recipient_city}`,
+      entityType: 'shipment',
+      entityId: shp.id,
+    });
+
     stmts.push({
       sql: `UPDATE shipments
             SET assigned_courier_id = ?, assigned_at = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND status NOT IN ('delivered', 'returned', 'cancelled')`,
-      params: [target.id, now, now, shp.id, auth.tenantId],
+            WHERE id = ? AND tenant_id = ?
+              ${scopedBranchId ? 'AND branch_id = ?' : ''}
+              AND deleted_at IS NULL
+              AND status NOT IN ('delivered', 'returned', 'cancelled')`,
+      params: [
+        target.id,
+        now,
+        now,
+        shp.id,
+        auth.tenantId,
+        ...(scopedBranchId ? [scopedBranchId] : []),
+      ],
     });
     stmts.push({
       sql: `INSERT INTO shipment_events (
         id, tenant_id, shipment_id, event_type, status_from, status_to,
         location_city, actor_type, actor_id, actor_name, note, is_public, created_at
-      ) VALUES (?, ?, ?, 'courier_assigned', ?, ?, ?, 'tenant', ?, ?, ?, 0, ?)`,
+      )
+      SELECT ?, ?, ?, 'courier_assigned', ?, ?, ?, 'tenant', ?, ?, ?, 0, ?
+      WHERE ${itemGuard}`,
       params: [
         generateId('evt'),
         auth.tenantId,
@@ -771,21 +862,19 @@ export async function bulkDistributeShipments(
         auth.fullName,
         `Bulk distributed (${input.strategy}) to ${target.full_name}`,
         now,
+        ...itemGuardParams,
       ],
     });
-    stmts.push(
-      buildNotificationStatement({
-        tenantId: auth.tenantId,
-        courierId: target.id,
-        type: 'shipment_assigned',
-        titleAr: 'تم إسناد شحنة لك',
-        titleEn: 'Shipment assigned to you',
-        bodyAr: `رقم التتبع: ${shp.tracking_number} — ${shp.recipient_city}`,
-        bodyEn: `Tracking: ${shp.tracking_number} — ${shp.recipient_city}`,
-        entityType: 'shipment',
-        entityId: shp.id,
-      }),
-    );
+    stmts.push({
+      sql: `INSERT INTO notifications (
+              id, tenant_id, user_id, courier_id, type,
+              title_ar, title_en, body_ar, body_en,
+              entity_type, entity_id, is_read, created_at
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?
+            WHERE ${itemGuard}`,
+      params: [...itemNotification.params, ...itemGuardParams],
+    });
   });
 
   stmts.push(
@@ -897,8 +986,20 @@ export async function transitionShipmentStatus(
   const deliveredExpr = input.toStatus === 'delivered' ? now : null;
   const cancelledExpr = input.toStatus === 'cancelled' ? now : null;
 
-  const updatedGuard = `EXISTS (SELECT 1 FROM shipments WHERE id = ? AND tenant_id = ? AND status = ? AND updated_at = ?)`;
-  const updatedGuardParams = [shipment.id, auth.tenantId, input.toStatus, now];
+  const updatedGuard = `EXISTS (
+    SELECT 1 FROM shipments
+    WHERE id = ? AND tenant_id = ? AND status = ? AND updated_at = ?
+      ${scopedBranchId ? 'AND branch_id = ?' : ''}
+      ${isCourier && scopedCourierId ? 'AND assigned_courier_id = ?' : ''}
+  )`;
+  const updatedGuardParams = [
+    shipment.id,
+    auth.tenantId,
+    input.toStatus,
+    now,
+    ...(scopedBranchId ? [scopedBranchId] : []),
+    ...(isCourier && scopedCourierId ? [scopedCourierId] : []),
+  ];
 
   const stmts: Array<{ sql: string; params: ReadonlyArray<string | number | null> }> = [
     {
@@ -909,7 +1010,9 @@ export async function transitionShipmentStatus(
                 delivered_at = COALESCE(?, delivered_at),
                 cancelled_at = COALESCE(?, cancelled_at),
                 updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND status = ? AND deleted_at IS NULL`,
+            WHERE id = ? AND tenant_id = ? AND status = ? AND deleted_at IS NULL
+              ${scopedBranchId ? 'AND branch_id = ?' : ''}
+              ${isCourier && scopedCourierId ? 'AND assigned_courier_id = ?' : ''}`,
       params: [
         input.toStatus,
         input.toStatus,
@@ -921,6 +1024,8 @@ export async function transitionShipmentStatus(
         shipment.id,
         auth.tenantId,
         shipment.status,
+        ...(scopedBranchId ? [scopedBranchId] : []),
+        ...(isCourier && scopedCourierId ? [scopedCourierId] : []),
       ],
     },
     {

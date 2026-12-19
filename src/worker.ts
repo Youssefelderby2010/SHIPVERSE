@@ -23,10 +23,15 @@ export default {
     if (url.pathname.startsWith('/api/')) {
       try {
         const db = resolveWorkerDatabase(env);
-        return await handleApiRequest(request, db, {
-          SHIPVERSE_OWNER_PASSCODE: env.SHIPVERSE_OWNER_PASSCODE,
-          SHIPVERSE_ENV: env.SHIPVERSE_ENV,
-        });
+        return await handleApiRequest(
+          request,
+          db,
+          {
+            SHIPVERSE_OWNER_PASSCODE: env.SHIPVERSE_OWNER_PASSCODE,
+            SHIPVERSE_ENV: env.SHIPVERSE_ENV,
+          },
+          { trustCfConnectingIp: true },
+        );
       } catch {
         return new Response(
           JSON.stringify({

@@ -124,7 +124,7 @@ export function createApiExpressApp(
         SHIPVERSE_OWNER_PASSCODE: process.env.SHIPVERSE_OWNER_PASSCODE,
         SHIPVERSE_ENV: process.env.SHIPVERSE_ENV ?? 'development',
       },
-      { trustedClientIp: trustedIp },
+      { trustedClientIp: trustedIp, trustCfConnectingIp: false },
     );
     await sendWebResponse(res, webRes);
   });

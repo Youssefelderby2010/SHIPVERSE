@@ -418,6 +418,9 @@ export async function createCourierSettlement(
   const filterParams =
     input.collectionIds && input.collectionIds.length > 0 ? input.collectionIds : [];
 
+  const branchFilterSql = scopedBranchId ? 'AND branch_id = ?' : '';
+  const branchFilterParams = scopedBranchId ? [scopedBranchId] : [];
+
   const rows = await db.all<{
     id: string;
     cod_amount_cents: number;
@@ -426,9 +429,9 @@ export async function createCourierSettlement(
   }>(
     `SELECT id, cod_amount_cents, delivery_fee_cents, total_collected_cents
      FROM collections
-     WHERE tenant_id = ? AND courier_id = ? AND status = 'collected' AND settlement_id IS NULL
+     WHERE tenant_id = ? AND courier_id = ? ${branchFilterSql} AND status = 'collected' AND settlement_id IS NULL
      ${filterSql}`,
-    [auth.tenantId, courier.id, ...filterParams],
+    [auth.tenantId, courier.id, ...branchFilterParams, ...filterParams],
   );
 
   if (rows.length === 0) {
@@ -475,9 +478,17 @@ export async function createCourierSettlement(
     {
       sql: `UPDATE collections
             SET status = 'settled', settlement_id = ?, settled_at = ?, updated_at = ?
-            WHERE tenant_id = ? AND courier_id = ? AND status = 'collected' AND settlement_id IS NULL
+            WHERE tenant_id = ? AND courier_id = ? ${branchFilterSql} AND status = 'collected' AND settlement_id IS NULL
               AND id IN (${claimedIds.map(() => '?').join(',')})`,
-      params: [settlementId, now, now, auth.tenantId, courier.id, ...claimedIds],
+      params: [
+        settlementId,
+        now,
+        now,
+        auth.tenantId,
+        courier.id,
+        ...branchFilterParams,
+        ...claimedIds,
+      ],
     },
     buildNotificationStatement({
       tenantId: auth.tenantId,
