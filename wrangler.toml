@@ -1,0 +1,56 @@
+# SHIPVERSE — Cloudflare Workers & D1 Configuration
+# IMPORTANT: Do NOT run `wrangler deploy` or `wrangler d1 migrations apply --remote`
+# without explicit operator approval.
+# Never store secrets or passcodes in this file.
+# Set secrets via: wrangler secret put SHIPVERSE_OWNER_PASSCODE --env production
+
+name = "shipverse"
+main = "src/worker.ts"
+compatibility_date = "2025-02-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[vars]
+SHIPVERSE_ENV = "development"
+
+# ---------------------------------------------------------------------------
+# Preview Environment (ISOLATED from Production Database)
+# Before using Preview Deployments with D1, create a dedicated preview database:
+#   wrangler d1 create shipverse-db-preview
+# Then uncomment and populate the block below with the PREVIEW database ID.
+# NEVER put the production database ID in [env.preview].
+# ---------------------------------------------------------------------------
+[env.preview]
+name = "shipverse-preview"
+
+[env.preview.vars]
+SHIPVERSE_ENV = "preview"
+
+# [[env.preview.d1_databases]]
+# binding = "DB"
+# database_name = "shipverse-db-preview"
+# database_id = "<REPLACE_WITH_PREVIEW_D1_DATABASE_ID>"
+# migrations_dir = "migrations"
+
+# ---------------------------------------------------------------------------
+# Production Environment (Real Cloudflare D1 Binding: shipverse-db)
+# Migrations are NEVER executed automatically on deploy.
+# Apply approved migrations manually:
+#   wrangler d1 migrations apply shipverse-db --remote --env production
+# ---------------------------------------------------------------------------
+[env.production]
+name = "shipverse"
+
+[env.production.vars]
+SHIPVERSE_ENV = "production"
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "shipverse-db"
+database_id = "7db0f24d-a692-4cc8-900e-b90198f0c094"
+migrations_dir = "migrations"

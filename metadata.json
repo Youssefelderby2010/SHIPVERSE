@@ -1,0 +1,6 @@
+{
+  "name": "SHIPVERSE",
+  "description": "منصة SaaS متعددة الشركات لإدارة عمليات شركات الشحن والتوصيل — Multi-tenant shipping and delivery operations SaaS platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

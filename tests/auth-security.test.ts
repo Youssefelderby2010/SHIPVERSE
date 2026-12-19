@@ -1,0 +1,700 @@
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { handleApiRequest } from '../src/server/app.ts';
+import { applyMigrationsToSqlite, createSqliteAdapter } from '../src/server/db/sqlite.ts';
+import { hashPassword, hashToken, verifyPassword } from '../src/server/security/crypto.ts';
+import { sanitizeAuditMetadata } from '../src/server/services/audit.ts';
+
+function req(urlPath: string, init: RequestInit = {}) {
+  return new Request(`http://localhost:3000${urlPath}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'shipverse',
+      ...(init.headers ?? {}),
+    },
+  });
+}
+
+describe('Authentication, scrypt & Owner Bootstrap Security', () => {
+  it('hashes passwords with scrypt and verifies them securely', async () => {
+    const h1 = await hashPassword('StrongPass!2026');
+    const h2 = await hashPassword('StrongPass!2026');
+    expect(h1.startsWith('scrypt$')).toBe(true);
+    expect(h1).not.toBe(h2);
+    expect(await verifyPassword('StrongPass!2026', h1)).toBe(true);
+    expect(await verifyPassword('WrongPass!2026', h1)).toBe(false);
+  });
+
+  it('scrubs secrets and passwords from audit log metadata', () => {
+    const clean = sanitizeAuditMetadata({
+      email: 'owner@shipverse.test',
+      password: 'secret-value',
+      passcode: '123456',
+      sessionToken: 'abc',
+      nested: { passwordHash: 'xyz', note: 'ok' },
+    });
+    expect(clean).toEqual({
+      email: 'owner@shipverse.test',
+      password: '[REDACTED]',
+      passcode: '[REDACTED]',
+      sessionToken: '[REDACTED]',
+      nested: { passwordHash: '[REDACTED]', note: 'ok' },
+    });
+  });
+
+  it('enforces SHIPVERSE_OWNER_PASSCODE, locks setup after claim, and hashes session tokens', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'TestPasscode#9988', SHIPVERSE_ENV: 'test' };
+
+      const statusBefore = await handleApiRequest(req('/api/auth/bootstrap-status'), db, env);
+      expect(await statusBefore.json()).toEqual({
+        ownerInitialized: false,
+        passcodeRequired: true,
+        setupAllowed: true,
+      });
+
+      // Wrong passcode rejected
+      const badSetup = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: 'wrong-code',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(badSetup.status).toBe(403);
+
+      // Correct passcode succeeds
+      const goodSetup = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Primary Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: 'TestPasscode#9988',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(goodSetup.status).toBe(201);
+      const setupJson = (await goodSetup.json()) as { token: string };
+      expect(setupJson.token.length).toBeGreaterThan(20);
+
+      // Raw token MUST NOT exist in DB
+      const rawInDb = await db.first(`SELECT id FROM sessions WHERE token_hash = ?`, [
+        setupJson.token,
+      ]);
+      expect(rawInDb).toBeNull();
+      const hashedInDb = await db.first(`SELECT id FROM sessions WHERE token_hash = ?`, [
+        hashToken(setupJson.token),
+      ]);
+      expect(hashedInDb).not.toBeNull();
+
+      // Second owner setup MUST be locked
+      const secondSetup = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Second Owner',
+            email: 'owner2@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: 'TestPasscode#9988',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(secondSetup.status).toBe(409);
+
+      // Passcode is NOT stored plaintext anywhere in platform_users
+      const ownerRow = await db.first<{ password_hash: string }>(
+        `SELECT password_hash FROM platform_users WHERE email = ?`,
+        ['owner@shipverse.test'],
+      );
+      expect(ownerRow?.password_hash.startsWith('scrypt$')).toBe(true);
+      expect(ownerRow?.password_hash).not.toContain('TestPasscode#9988');
+
+      // Logout revokes session immediately
+      const logoutRes = await handleApiRequest(
+        req('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${setupJson.token}` },
+        }),
+        db,
+        env,
+      );
+      expect(logoutRes.status).toBe(200);
+
+      const meAfterLogout = await handleApiRequest(
+        req('/api/auth/me', { headers: { Authorization: `Bearer ${setupJson.token}` } }),
+        db,
+        env,
+      );
+      expect(((await meAfterLogout.json()) as { authenticated: boolean }).authenticated).toBe(
+        false,
+      );
+
+      // Expired session rejected
+      const expiredToken = 'expired_token_value_1234567890';
+      await db.run(
+        `INSERT INTO sessions (id, token_hash, subject_type, subject_id, created_at, expires_at, last_seen_at)
+         VALUES ('ses_exp', ?, 'platform', (SELECT id FROM platform_users LIMIT 1), '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z', '2020-01-01T00:00:00Z')`,
+        [hashToken(expiredToken)],
+      );
+      const meExpired = await handleApiRequest(
+        req('/api/auth/me', { headers: { Authorization: `Bearer ${expiredToken}` } }),
+        db,
+        env,
+      );
+      expect(((await meExpired.json()) as { authenticated: boolean }).authenticated).toBe(false);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('locks account after 5 consecutive failed login attempts', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_ENV: 'test' };
+      await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'rate@shipverse.test',
+            password: 'CorrectPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+
+      for (let i = 0; i < 5; i++) {
+        const res = await handleApiRequest(
+          req('/api/auth/platform/login', {
+            method: 'POST',
+            body: JSON.stringify({ email: 'rate@shipverse.test', password: 'wrong' }),
+          }),
+          db,
+          env,
+        );
+        expect(res.status).toBe(401);
+      }
+
+      const locked = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          body: JSON.stringify({ email: 'rate@shipverse.test', password: 'CorrectPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(locked.status).toBe(429);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('recovers primary owner password only with valid SHIPVERSE_OWNER_PASSCODE and revokes old sessions', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'RecoverSecret#4321', SHIPVERSE_ENV: 'test' };
+
+      const setupRes = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OldPassword!2026',
+            passcode: 'RecoverSecret#4321',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(setupRes.status).toBe(201);
+      const { token: oldToken } = (await setupRes.json()) as { token: string };
+
+      // Disabled when secret is unset
+      const disabledRes = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: 'RecoverSecret#4321',
+            newPassword: 'NewPassword!2026',
+          }),
+        }),
+        db,
+        { SHIPVERSE_ENV: 'test' },
+      );
+      expect(disabledRes.status).toBe(403);
+
+      // Rejects wrong passcode and wrong email uniformly
+      const wrongPasscode = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: 'WrongPasscode',
+            newPassword: 'NewPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(wrongPasscode.status).toBe(403);
+
+      const wrongEmail = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'other@shipverse.test',
+            passcode: 'RecoverSecret#4321',
+            newPassword: 'NewPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(wrongEmail.status).toBe(403);
+
+      // Trigger 5 failed logins to verify recovery also clears login lockout
+      for (let i = 0; i < 5; i++) {
+        await handleApiRequest(
+          req('/api/auth/platform/login', {
+            method: 'POST',
+            body: JSON.stringify({ email: 'owner@shipverse.test', password: 'wrong' }),
+          }),
+          db,
+          env,
+        );
+      }
+
+      // Valid recovery succeeds
+      const okReset = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: 'RecoverSecret#4321',
+            newPassword: 'NewPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(okReset.status).toBe(200);
+
+      // Old session must be revoked immediately
+      const oldMe = await handleApiRequest(
+        req('/api/auth/me', { headers: { Authorization: `Bearer ${oldToken}` } }),
+        db,
+        env,
+      );
+      expect(((await oldMe.json()) as { authenticated: boolean }).authenticated).toBe(false);
+
+      // Old password rejected, new password accepted
+      const oldLogin = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          body: JSON.stringify({ email: 'owner@shipverse.test', password: 'OldPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(oldLogin.status).toBe(401);
+
+      const newLogin = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          body: JSON.stringify({ email: 'owner@shipverse.test', password: 'NewPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(newLogin.status).toBe(200);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('rejects passcodes shorter than 16 characters, rejects password equal to passcode, and trims surrounding whitespace', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const shortEnv = { SHIPVERSE_OWNER_PASSCODE: 'ShortPass#123', SHIPVERSE_ENV: 'test' };
+      const strongPasscode = 'StrongRecovery#2026!';
+      const strongEnv = { SHIPVERSE_OWNER_PASSCODE: strongPasscode, SHIPVERSE_ENV: 'test' };
+
+      const setupRes = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'InitialPassword!2026',
+            passcode: strongPasscode,
+          }),
+        }),
+        db,
+        strongEnv,
+      );
+      expect(setupRes.status).toBe(201);
+
+      // Shorter than 16 chars must be refused
+      const shortRes = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: 'ShortPass#123',
+            newPassword: 'UpdatedPassword!2026',
+          }),
+        }),
+        db,
+        shortEnv,
+      );
+      expect(shortRes.status).toBe(403);
+      expect(((await shortRes.json()) as { error: string }).error).toBe(
+        'RECOVERY_PASSCODE_TOO_SHORT',
+      );
+
+      // Wrong passcode must not oracle-leak PASSWORD_EQUALS_PASSCODE
+      const oracleAttempt = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: 'WrongPasscode#999999',
+            newPassword: strongPasscode,
+          }),
+        }),
+        db,
+        strongEnv,
+      );
+      expect(oracleAttempt.status).toBe(403);
+      expect(((await oracleAttempt.json()) as { error: string }).error).toBe(
+        'INVALID_RECOVERY_CREDENTIALS',
+      );
+
+      // Setting newPassword equal to passcode (exact or with surrounding spaces) is rejected
+      const equalExact = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: strongPasscode,
+            newPassword: strongPasscode,
+          }),
+        }),
+        db,
+        strongEnv,
+      );
+      expect(equalExact.status).toBe(400);
+      expect(((await equalExact.json()) as { error: string }).error).toBe(
+        'PASSWORD_EQUALS_PASSCODE',
+      );
+
+      const equalPadded = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: strongPasscode,
+            newPassword: `  ${strongPasscode}  `,
+          }),
+        }),
+        db,
+        strongEnv,
+      );
+      expect(equalPadded.status).toBe(400);
+
+      // Passcode with surrounding spaces is trimmed consistently and succeeds
+      const trimmedOk = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: '  owner@shipverse.test  ',
+            passcode: `   ${strongPasscode}   `,
+            newPassword: 'CompletelyNewPassword!99',
+          }),
+        }),
+        db,
+        strongEnv,
+      );
+      expect(trimmedOk.status).toBe(200);
+
+      const loginNew = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            password: 'CompletelyNewPassword!99',
+          }),
+        }),
+        db,
+        strongEnv,
+      );
+      expect(loginNew.status).toBe(200);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('rate-limits owner recovery both per IP and globally across multiple IPs / spoofed X-Forwarded-For', async () => {
+    // Part 1: Single IP limit
+    const dbIp = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(dbIp, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'GlobalRecovery#2026!', SHIPVERSE_ENV: 'test' };
+      await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'InitialPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        dbIp,
+        env,
+      );
+
+      for (let i = 0; i < 5; i++) {
+        const res = await handleApiRequest(
+          req('/api/auth/platform/reset-owner-password', {
+            method: 'POST',
+            headers: { 'cf-connecting-ip': '203.0.113.10' },
+            body: JSON.stringify({
+              email: 'owner@shipverse.test',
+              passcode: 'WrongPasscodeAttempt123',
+              newPassword: 'UpdatedPassword!2026',
+            }),
+          }),
+          dbIp,
+          env,
+        );
+        expect(res.status).toBe(403);
+      }
+
+      const ipLocked = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '203.0.113.10' },
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+            newPassword: 'UpdatedPassword!2026',
+          }),
+        }),
+        dbIp,
+        env,
+      );
+      expect(ipLocked.status).toBe(429);
+    } finally {
+      dbIp.close?.();
+    }
+
+    // Part 2: Distributed multi-IP + spoofed X-Forwarded-For must still hit fixed owner bucket
+    const dbGlobal = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(dbGlobal, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'GlobalRecovery#2026!', SHIPVERSE_ENV: 'test' };
+      await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'InitialPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        dbGlobal,
+        env,
+      );
+
+      for (let i = 0; i < 5; i++) {
+        const res = await handleApiRequest(
+          req('/api/auth/platform/reset-owner-password', {
+            method: 'POST',
+            headers: {
+              'cf-connecting-ip': `198.51.100.${i + 1}`,
+              'x-forwarded-for': `10.0.0.${i + 1}, 172.16.0.${i + 1}`,
+            },
+            body: JSON.stringify({
+              email: 'owner@shipverse.test',
+              passcode: `BadGuessNumber-${i}-XXXX`,
+              newPassword: 'UpdatedPassword!2026',
+            }),
+          }),
+          dbGlobal,
+          env,
+        );
+        expect(res.status).toBe(403);
+      }
+
+      const globalLocked = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          headers: {
+            'cf-connecting-ip': '198.51.100.250',
+            'x-forwarded-for': '192.0.2.99',
+          },
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+            newPassword: 'UpdatedPassword!2026',
+          }),
+        }),
+        dbGlobal,
+        env,
+      );
+      expect(globalLocked.status).toBe(429);
+    } finally {
+      dbGlobal.close?.();
+    }
+  });
+
+  it('revokes all active owner sessions while leaving company admin sessions and logins unaffected', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'StrongOwnerSecret#26', SHIPVERSE_ENV: 'test' };
+
+      // Initialize owner (session 1)
+      const setupRes = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Primary Owner',
+            email: 'owner@shipverse.test',
+            password: 'OldOwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(setupRes.status).toBe(201);
+      const { token: ownerSession1 } = (await setupRes.json()) as { token: string };
+
+      // Second owner login (session 2)
+      const login2 = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            password: 'OldOwnerPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(login2.status).toBe(200);
+      const { token: ownerSession2 } = (await login2.json()) as { token: string };
+
+      // Create a shipping company + admin account
+      const createCo = await handleApiRequest(
+        req('/api/platform/tenants', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerSession1}` },
+          body: JSON.stringify({
+            nameAr: 'شركة الاختبار',
+            nameEn: 'Test Shipping Co',
+            slug: 'test-shipping-co',
+            email: 'ops@test-shipping.test',
+            phone: '+966500000001',
+            countryCode: 'SA',
+            currencyCode: 'SAR',
+            timezone: 'Asia/Riyadh',
+            hqCity: 'Riyadh',
+            adminName: 'Company Admin',
+            adminEmail: 'admin@test-shipping.test',
+            adminPassword: 'CompanyAdminPass!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(createCo.status).toBe(201);
+
+      const tenantLogin = await handleApiRequest(
+        req('/api/auth/tenant/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'admin@test-shipping.test',
+            password: 'CompanyAdminPass!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(tenantLogin.status).toBe(200);
+      const { token: companySession } = (await tenantLogin.json()) as { token: string };
+
+      // Reset owner password
+      const resetRes = await handleApiRequest(
+        req('/api/auth/platform/reset-owner-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'owner@shipverse.test',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+            newPassword: 'BrandNewOwnerPass!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(resetRes.status).toBe(200);
+
+      // BOTH owner sessions must be revoked
+      for (const tok of [ownerSession1, ownerSession2]) {
+        const me = await handleApiRequest(
+          req('/api/auth/me', { headers: { Authorization: `Bearer ${tok}` } }),
+          db,
+          env,
+        );
+        expect(((await me.json()) as { authenticated: boolean }).authenticated).toBe(false);
+      }
+
+      // Company admin session AND fresh login remain unaffected
+      const companyMe = await handleApiRequest(
+        req('/api/auth/me', { headers: { Authorization: `Bearer ${companySession}` } }),
+        db,
+        env,
+      );
+      expect(((await companyMe.json()) as { authenticated: boolean }).authenticated).toBe(true);
+
+      const companyRelogin = await handleApiRequest(
+        req('/api/auth/tenant/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'admin@test-shipping.test',
+            password: 'CompanyAdminPass!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(companyRelogin.status).toBe(200);
+    } finally {
+      db.close?.();
+    }
+  });
+});

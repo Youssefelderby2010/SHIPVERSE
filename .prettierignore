@@ -1,0 +1,9 @@
+node_modules
+dist
+.data
+.wrangler
+bun.lock
+package-lock.json
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

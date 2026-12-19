@@ -1,0 +1,1043 @@
+import type { DatabaseAdapter } from '../db/types.ts';
+import { AppError, isConstraintError } from '../errors.ts';
+import { generateId, hashPassword } from '../security/crypto.ts';
+import { buildAuditStatement, writeAuditLog } from './audit.ts';
+import { assertPermission, type RequestMeta, type TenantAuthContext } from './auth.ts';
+import type {
+  AuditLogDTO,
+  BillingCycle,
+  BranchDTO,
+  CourierDTO,
+  RoleDTO,
+  SubscriptionPlan,
+  SubscriptionStatus,
+  TenantOverview,
+  TenantRoleCode,
+  TenantStatus,
+  TenantUserDTO,
+  VehicleType,
+} from '../../shared/types.ts';
+
+function parseMetaJson(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function assertBranchBelongsToTenant(
+  db: DatabaseAdapter,
+  tenantId: string,
+  branchId: string,
+): Promise<void> {
+  const row = await db.first<{ id: string }>(
+    `SELECT id FROM branches WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [branchId, tenantId],
+  );
+  if (!row) {
+    throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+  }
+}
+
+async function getTenantSubscriptionLimits(
+  db: DatabaseAdapter,
+  tenantId: string,
+): Promise<{ maxBranches: number; maxUsers: number; maxCouriers: number } | null> {
+  const sub = await db.first<{
+    max_branches: number;
+    max_users: number;
+    max_couriers: number;
+  }>(
+    `SELECT max_branches, max_users, max_couriers
+     FROM tenant_subscriptions
+     WHERE tenant_id = ?`,
+    [tenantId],
+  );
+  if (!sub) return null;
+  return {
+    maxBranches: Number(sub.max_branches),
+    maxUsers: Number(sub.max_users),
+    maxCouriers: Number(sub.max_couriers),
+  };
+}
+
+export async function getTenantOverview(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+): Promise<TenantOverview> {
+  assertPermission(auth, 'tenant.profile.read');
+
+  // tenantId is strictly sourced from the authenticated server session.
+  const tenantId = auth.tenantId;
+
+  const [tenant, sub, branches, users, couriers, audits] = await Promise.all([
+    db.first<{
+      id: string;
+      slug: string;
+      name_ar: string;
+      name_en: string | null;
+      email: string;
+      phone: string;
+      country_code: string;
+      currency_code: string;
+      timezone: string;
+      status: TenantStatus;
+    }>(
+      `SELECT id, slug, name_ar, name_en, email, phone, country_code, currency_code, timezone, status
+       FROM tenants WHERE id = ? AND deleted_at IS NULL`,
+      [tenantId],
+    ),
+    db.first<{
+      plan_code: SubscriptionPlan;
+      status: SubscriptionStatus;
+      billing_cycle: BillingCycle;
+      max_branches: number;
+      max_users: number;
+      max_couriers: number;
+      ends_at: string | null;
+    }>(
+      `SELECT plan_code, status, billing_cycle, max_branches, max_users, max_couriers, ends_at
+       FROM tenant_subscriptions WHERE tenant_id = ?`,
+      [tenantId],
+    ),
+    db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM branches WHERE tenant_id = ? AND deleted_at IS NULL`,
+      [tenantId],
+    ),
+    db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND deleted_at IS NULL`,
+      [tenantId],
+    ),
+    db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND deleted_at IS NULL`,
+      [tenantId],
+    ),
+    db.first<{ count: number }>(`SELECT COUNT(*) AS count FROM audit_logs WHERE tenant_id = ?`, [
+      tenantId,
+    ]),
+  ]);
+
+  if (!tenant) {
+    throw new AppError(404, 'TENANT_NOT_FOUND', 'Company record not found.');
+  }
+
+  return {
+    tenant: {
+      id: tenant.id,
+      slug: tenant.slug,
+      nameAr: tenant.name_ar,
+      nameEn: tenant.name_en,
+      email: tenant.email,
+      phone: tenant.phone,
+      countryCode: tenant.country_code,
+      currencyCode: tenant.currency_code,
+      timezone: tenant.timezone,
+      status: tenant.status,
+    },
+    subscription: sub
+      ? {
+          planCode: sub.plan_code,
+          status: sub.status,
+          billingCycle: sub.billing_cycle,
+          maxBranches: Number(sub.max_branches),
+          maxUsers: Number(sub.max_users),
+          maxCouriers: Number(sub.max_couriers),
+          endsAt: sub.ends_at,
+        }
+      : null,
+    counts: {
+      branches: Number(branches?.count ?? 0),
+      users: Number(users?.count ?? 0),
+      couriers: Number(couriers?.count ?? 0),
+      auditLogs: Number(audits?.count ?? 0),
+    },
+  };
+}
+
+export async function updateTenantProfile(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  input: {
+    nameAr: string;
+    nameEn?: string | null;
+    phone: string;
+    timezone?: string;
+    currencyCode?: string;
+  },
+  meta: RequestMeta,
+): Promise<void> {
+  assertPermission(auth, 'tenant.profile.write');
+  const now = new Date().toISOString();
+
+  await db.batch([
+    {
+      sql: `UPDATE tenants
+            SET name_ar = ?,
+                name_en = ?,
+                phone = ?,
+                timezone = COALESCE(?, timezone),
+                currency_code = COALESCE(?, currency_code),
+                updated_at = ?
+            WHERE id = ? AND deleted_at IS NULL`,
+      params: [
+        input.nameAr,
+        input.nameEn ?? null,
+        input.phone,
+        input.timezone ?? null,
+        input.currencyCode ?? null,
+        now,
+        auth.tenantId,
+      ],
+    },
+    buildAuditStatement({
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'tenant.profile.updated',
+      resourceType: 'tenant',
+      resourceId: auth.tenantId,
+      outcome: 'success',
+      metadata: { nameAr: input.nameAr },
+      ipAddress: meta.ipAddress,
+    }),
+  ]);
+}
+
+export async function listBranches(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+): Promise<BranchDTO[]> {
+  assertPermission(auth, 'branches.read');
+
+  const rows = await db.all<{
+    id: string;
+    code: string;
+    name_ar: string;
+    name_en: string | null;
+    city: string;
+    address: string | null;
+    phone: string | null;
+    is_headquarters: number;
+    status: BranchDTO['status'];
+    courier_count: number;
+    created_at: string;
+    updated_at: string;
+  }>(
+    `SELECT
+       b.id, b.code, b.name_ar, b.name_en, b.city, b.address, b.phone,
+       b.is_headquarters, b.status, b.created_at, b.updated_at,
+       (SELECT COUNT(*) FROM couriers c WHERE c.tenant_id = b.tenant_id AND c.branch_id = b.id AND c.deleted_at IS NULL) AS courier_count
+     FROM branches b
+     WHERE b.tenant_id = ? AND b.deleted_at IS NULL
+     ORDER BY b.is_headquarters DESC, b.created_at DESC`,
+    [auth.tenantId],
+  );
+
+  return rows.map((row) => ({
+    id: row.id,
+    code: row.code,
+    nameAr: row.name_ar,
+    nameEn: row.name_en,
+    city: row.city,
+    address: row.address,
+    phone: row.phone,
+    isHeadquarters: row.is_headquarters === 1,
+    status: row.status,
+    courierCount: Number(row.courier_count ?? 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }));
+}
+
+export async function createBranch(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  input: {
+    code: string;
+    nameAr: string;
+    nameEn?: string;
+    city: string;
+    address?: string;
+    phone?: string;
+    isHeadquarters?: boolean;
+  },
+  meta: RequestMeta,
+): Promise<{ id: string }> {
+  assertPermission(auth, 'branches.write');
+
+  const limits = await getTenantSubscriptionLimits(db, auth.tenantId);
+  if (limits) {
+    const countRow = await db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM branches WHERE tenant_id = ? AND deleted_at IS NULL`,
+      [auth.tenantId],
+    );
+    if (Number(countRow?.count ?? 0) >= limits.maxBranches) {
+      throw new AppError(403, 'PLAN_LIMIT_REACHED', 'Branch limit reached for your current plan.');
+    }
+  }
+
+  const id = generateId('brn');
+  const now = new Date().toISOString();
+
+  try {
+    await db.batch([
+      {
+        sql: `INSERT INTO branches (
+          id, tenant_id, code, name_ar, name_en, city, address, phone,
+          is_headquarters, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+        params: [
+          id,
+          auth.tenantId,
+          input.code,
+          input.nameAr,
+          input.nameEn || null,
+          input.city,
+          input.address || null,
+          input.phone || null,
+          input.isHeadquarters ? 1 : 0,
+          now,
+          now,
+        ],
+      },
+      buildAuditStatement({
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'branch.created',
+        resourceType: 'branch',
+        resourceId: id,
+        outcome: 'success',
+        metadata: { code: input.code, city: input.city },
+        ipAddress: meta.ipAddress,
+      }),
+    ]);
+  } catch (error) {
+    if (isConstraintError(error)) {
+      throw new AppError(
+        409,
+        'DUPLICATE_BRANCH_CODE',
+        'Branch code already exists in your company.',
+      );
+    }
+    throw error;
+  }
+
+  return { id };
+}
+
+export async function updateBranch(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  branchId: string,
+  input: {
+    nameAr: string;
+    nameEn?: string | null;
+    city: string;
+    address?: string | null;
+    phone?: string | null;
+    status?: 'active' | 'inactive';
+  },
+  meta: RequestMeta,
+): Promise<void> {
+  assertPermission(auth, 'branches.write');
+  await assertBranchBelongsToTenant(db, auth.tenantId, branchId);
+
+  const now = new Date().toISOString();
+  await db.batch([
+    {
+      sql: `UPDATE branches
+            SET name_ar = ?, name_en = ?, city = ?, address = ?, phone = ?,
+                status = COALESCE(?, status), updated_at = ?
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      params: [
+        input.nameAr,
+        input.nameEn ?? null,
+        input.city,
+        input.address ?? null,
+        input.phone ?? null,
+        input.status ?? null,
+        now,
+        branchId,
+        auth.tenantId,
+      ],
+    },
+    buildAuditStatement({
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.updated',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'success',
+      metadata: { nameAr: input.nameAr, status: input.status ?? null },
+      ipAddress: meta.ipAddress,
+    }),
+  ]);
+}
+
+export async function archiveBranch(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  branchId: string,
+  meta: RequestMeta,
+): Promise<void> {
+  assertPermission(auth, 'branches.write');
+  await assertBranchBelongsToTenant(db, auth.tenantId, branchId);
+
+  const activeCouriers = await db.first<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
+    [auth.tenantId, branchId],
+  );
+  if (Number(activeCouriers?.count ?? 0) > 0) {
+    throw new AppError(
+      409,
+      'BRANCH_HAS_COURIERS',
+      'Cannot archive a branch that still has active couriers assigned.',
+    );
+  }
+
+  const now = new Date().toISOString();
+  await db.batch([
+    {
+      sql: `UPDATE branches SET status = 'archived', deleted_at = ?, updated_at = ?
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      params: [now, now, branchId, auth.tenantId],
+    },
+    buildAuditStatement({
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archived',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'success',
+      ipAddress: meta.ipAddress,
+    }),
+  ]);
+}
+
+export async function listTenantRoles(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+): Promise<RoleDTO[]> {
+  assertPermission(auth, 'users.read');
+
+  const roles = await db.all<{
+    id: string;
+    code: string;
+    name_ar: string;
+    name_en: string;
+    scope: 'platform' | 'tenant';
+  }>(
+    `SELECT id, code, name_ar, name_en, scope FROM roles WHERE scope = 'tenant' ORDER BY code ASC`,
+  );
+
+  const perms = await db.all<{ role_id: string; code: string }>(
+    `SELECT rp.role_id, p.code
+     FROM role_permissions rp
+     INNER JOIN permissions p ON p.id = rp.permission_id
+     INNER JOIN roles r ON r.id = rp.role_id
+     WHERE r.scope = 'tenant' AND p.scope = 'tenant'`,
+  );
+
+  const byRole = new Map<string, string[]>();
+  for (const row of perms) {
+    const arr = byRole.get(row.role_id) ?? [];
+    arr.push(row.code);
+    byRole.set(row.role_id, arr);
+  }
+
+  return roles.map((r) => ({
+    id: r.id,
+    code: r.code,
+    nameAr: r.name_ar,
+    nameEn: r.name_en,
+    scope: r.scope,
+    permissions: byRole.get(r.id) ?? [],
+  }));
+}
+
+export async function listTenantUsers(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+): Promise<TenantUserDTO[]> {
+  assertPermission(auth, 'users.read');
+
+  const users = await db.all<{
+    id: string;
+    branch_id: string | null;
+    branch_name_ar: string | null;
+    email: string;
+    full_name: string;
+    phone: string | null;
+    status: TenantUserDTO['status'];
+    last_login_at: string | null;
+    created_at: string;
+    updated_at: string;
+  }>(
+    `SELECT
+       u.id, u.branch_id, b.name_ar AS branch_name_ar, u.email, u.full_name,
+       u.phone, u.status, u.last_login_at, u.created_at, u.updated_at
+     FROM users u
+     LEFT JOIN branches b ON b.id = u.branch_id AND b.tenant_id = u.tenant_id
+     WHERE u.tenant_id = ? AND u.deleted_at IS NULL
+     ORDER BY u.created_at DESC`,
+    [auth.tenantId],
+  );
+
+  const roleAssignments = await db.all<{ user_id: string; code: string }>(
+    `SELECT ur.user_id, r.code
+     FROM user_roles ur
+     INNER JOIN roles r ON r.id = ur.role_id
+     WHERE ur.tenant_id = ? AND r.scope = 'tenant'`,
+    [auth.tenantId],
+  );
+
+  const roleMap = new Map<string, string[]>();
+  for (const row of roleAssignments) {
+    const arr = roleMap.get(row.user_id) ?? [];
+    arr.push(row.code);
+    roleMap.set(row.user_id, arr);
+  }
+
+  return users.map((u) => ({
+    id: u.id,
+    branchId: u.branch_id,
+    branchNameAr: u.branch_name_ar,
+    email: u.email,
+    fullName: u.full_name,
+    phone: u.phone,
+    status: u.status,
+    roleCodes: roleMap.get(u.id) ?? [],
+    lastLoginAt: u.last_login_at,
+    createdAt: u.created_at,
+    updatedAt: u.updated_at,
+  }));
+}
+
+export async function createTenantUser(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  input: {
+    fullName: string;
+    email: string;
+    phone?: string;
+    password: string;
+    branchId?: string | null;
+    roleCode: TenantRoleCode;
+  },
+  meta: RequestMeta,
+): Promise<{ id: string }> {
+  assertPermission(auth, 'users.write');
+
+  const limits = await getTenantSubscriptionLimits(db, auth.tenantId);
+  if (limits) {
+    const countRow = await db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND deleted_at IS NULL`,
+      [auth.tenantId],
+    );
+    if (Number(countRow?.count ?? 0) >= limits.maxUsers) {
+      throw new AppError(403, 'PLAN_LIMIT_REACHED', 'User limit reached for your current plan.');
+    }
+  }
+
+  if (input.branchId) {
+    await assertBranchBelongsToTenant(db, auth.tenantId, input.branchId);
+  }
+
+  const role = await db.first<{ id: string }>(
+    `SELECT id FROM roles WHERE scope = 'tenant' AND code = ?`,
+    [input.roleCode],
+  );
+  if (!role) {
+    throw new AppError(400, 'INVALID_ROLE', 'Invalid company role.');
+  }
+
+  const userId = generateId('usr');
+  const userRoleId = generateId('url');
+  const now = new Date().toISOString();
+  const passwordHash = await hashPassword(input.password);
+
+  try {
+    await db.batch([
+      {
+        sql: `INSERT INTO users (
+          id, tenant_id, branch_id, email, full_name, phone, password_hash, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+        params: [
+          userId,
+          auth.tenantId,
+          input.branchId || null,
+          input.email,
+          input.fullName,
+          input.phone || null,
+          passwordHash,
+          now,
+          now,
+        ],
+      },
+      {
+        sql: `INSERT INTO user_roles (id, tenant_id, user_id, role_id, assigned_by, created_at)
+              VALUES (?, ?, ?, ?, ?, ?)`,
+        params: [userRoleId, auth.tenantId, userId, role.id, auth.userId, now],
+      },
+      buildAuditStatement({
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'user.created',
+        resourceType: 'user',
+        resourceId: userId,
+        outcome: 'success',
+        metadata: { email: input.email, roleCode: input.roleCode },
+        ipAddress: meta.ipAddress,
+      }),
+    ]);
+  } catch (error) {
+    if (isConstraintError(error)) {
+      throw new AppError(409, 'EMAIL_TAKEN', 'This email address is already registered.');
+    }
+    throw error;
+  }
+
+  return { id: userId };
+}
+
+export async function updateTenantUser(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  targetUserId: string,
+  input: {
+    fullName: string;
+    phone?: string | null;
+    branchId?: string | null;
+    status?: 'active' | 'suspended';
+    roleCode?: TenantRoleCode;
+  },
+  meta: RequestMeta,
+): Promise<void> {
+  assertPermission(auth, 'users.write');
+
+  const existing = await db.first<{ id: string }>(
+    `SELECT id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [targetUserId, auth.tenantId],
+  );
+  if (!existing) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found in your company.');
+  }
+
+  if (targetUserId === auth.userId && input.status === 'suspended') {
+    throw new AppError(400, 'SELF_SUSPEND_FORBIDDEN', 'You cannot suspend your own account.');
+  }
+
+  if (input.branchId) {
+    await assertBranchBelongsToTenant(db, auth.tenantId, input.branchId);
+  }
+
+  const now = new Date().toISOString();
+  const statements: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
+    {
+      sql: `UPDATE users
+            SET full_name = ?, phone = ?, branch_id = ?,
+                status = COALESCE(?, status), updated_at = ?
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      params: [
+        input.fullName,
+        input.phone ?? null,
+        input.branchId ?? null,
+        input.status ?? null,
+        now,
+        targetUserId,
+        auth.tenantId,
+      ],
+    },
+  ];
+
+  if (input.roleCode) {
+    if (targetUserId === auth.userId && input.roleCode !== 'company_admin') {
+      throw new AppError(400, 'SELF_DEMOTION_FORBIDDEN', 'You cannot remove your own admin role.');
+    }
+    const role = await db.first<{ id: string }>(
+      `SELECT id FROM roles WHERE scope = 'tenant' AND code = ?`,
+      [input.roleCode],
+    );
+    if (!role) {
+      throw new AppError(400, 'INVALID_ROLE', 'Invalid company role.');
+    }
+    statements.push({
+      sql: `DELETE FROM user_roles WHERE tenant_id = ? AND user_id = ?`,
+      params: [auth.tenantId, targetUserId],
+    });
+    statements.push({
+      sql: `INSERT INTO user_roles (id, tenant_id, user_id, role_id, assigned_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)`,
+      params: [generateId('url'), auth.tenantId, targetUserId, role.id, auth.userId, now],
+    });
+  }
+
+  if (input.status === 'suspended') {
+    statements.push({
+      sql: `UPDATE sessions SET revoked_at = ? WHERE tenant_id = ? AND subject_type = 'tenant' AND subject_id = ? AND revoked_at IS NULL`,
+      params: [now, auth.tenantId, targetUserId],
+    });
+  }
+
+  statements.push(
+    buildAuditStatement({
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'user.updated',
+      resourceType: 'user',
+      resourceId: targetUserId,
+      outcome: 'success',
+      metadata: { roleCode: input.roleCode ?? null, status: input.status ?? null },
+      ipAddress: meta.ipAddress,
+    }),
+  );
+
+  await db.batch(statements);
+}
+
+export async function archiveTenantUser(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  targetUserId: string,
+  meta: RequestMeta,
+): Promise<void> {
+  assertPermission(auth, 'users.write');
+
+  if (targetUserId === auth.userId) {
+    throw new AppError(400, 'SELF_ARCHIVE_FORBIDDEN', 'You cannot archive your own account.');
+  }
+
+  const existing = await db.first<{ id: string }>(
+    `SELECT id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [targetUserId, auth.tenantId],
+  );
+  if (!existing) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found in your company.');
+  }
+
+  const now = new Date().toISOString();
+  await db.batch([
+    {
+      sql: `UPDATE users SET status = 'archived', deleted_at = ?, updated_at = ?
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      params: [now, now, targetUserId, auth.tenantId],
+    },
+    {
+      sql: `UPDATE sessions SET revoked_at = ?
+            WHERE tenant_id = ? AND subject_type = 'tenant' AND subject_id = ? AND revoked_at IS NULL`,
+      params: [now, auth.tenantId, targetUserId],
+    },
+    buildAuditStatement({
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'user.archived',
+      resourceType: 'user',
+      resourceId: targetUserId,
+      outcome: 'success',
+      ipAddress: meta.ipAddress,
+    }),
+  ]);
+}
+
+export async function listCouriers(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+): Promise<CourierDTO[]> {
+  assertPermission(auth, 'couriers.read');
+
+  const rows = await db.all<{
+    id: string;
+    branch_id: string;
+    branch_name_ar: string | null;
+    code: string;
+    full_name: string;
+    phone: string;
+    national_id: string | null;
+    vehicle_type: VehicleType;
+    vehicle_plate: string | null;
+    status: CourierDTO['status'];
+    created_at: string;
+    updated_at: string;
+  }>(
+    `SELECT
+       c.id, c.branch_id, b.name_ar AS branch_name_ar, c.code, c.full_name,
+       c.phone, c.national_id, c.vehicle_type, c.vehicle_plate, c.status,
+       c.created_at, c.updated_at
+     FROM couriers c
+     INNER JOIN branches b ON b.id = c.branch_id AND b.tenant_id = c.tenant_id
+     WHERE c.tenant_id = ? AND c.deleted_at IS NULL
+     ORDER BY c.created_at DESC`,
+    [auth.tenantId],
+  );
+
+  return rows.map((row) => ({
+    id: row.id,
+    branchId: row.branch_id,
+    branchNameAr: row.branch_name_ar,
+    code: row.code,
+    fullName: row.full_name,
+    phone: row.phone,
+    nationalId: row.national_id,
+    vehicleType: row.vehicle_type,
+    vehiclePlate: row.vehicle_plate,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }));
+}
+
+export async function createCourier(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  input: {
+    branchId: string;
+    code: string;
+    fullName: string;
+    phone: string;
+    nationalId?: string;
+    vehicleType: VehicleType;
+    vehiclePlate?: string;
+  },
+  meta: RequestMeta,
+): Promise<{ id: string }> {
+  assertPermission(auth, 'couriers.write');
+
+  const limits = await getTenantSubscriptionLimits(db, auth.tenantId);
+  if (limits) {
+    const countRow = await db.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND deleted_at IS NULL`,
+      [auth.tenantId],
+    );
+    if (Number(countRow?.count ?? 0) >= limits.maxCouriers) {
+      throw new AppError(403, 'PLAN_LIMIT_REACHED', 'Courier limit reached for your current plan.');
+    }
+  }
+
+  // Explicitly ensure branch belongs to the caller's tenant.
+  await assertBranchBelongsToTenant(db, auth.tenantId, input.branchId);
+
+  const id = generateId('cur');
+  const now = new Date().toISOString();
+
+  try {
+    await db.batch([
+      {
+        sql: `INSERT INTO couriers (
+          id, tenant_id, branch_id, code, full_name, phone, national_id,
+          vehicle_type, vehicle_plate, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+        params: [
+          id,
+          auth.tenantId,
+          input.branchId,
+          input.code,
+          input.fullName,
+          input.phone,
+          input.nationalId || null,
+          input.vehicleType,
+          input.vehiclePlate || null,
+          now,
+          now,
+        ],
+      },
+      buildAuditStatement({
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'courier.created',
+        resourceType: 'courier',
+        resourceId: id,
+        outcome: 'success',
+        metadata: { code: input.code, branchId: input.branchId },
+        ipAddress: meta.ipAddress,
+      }),
+    ]);
+  } catch (error) {
+    if (isConstraintError(error)) {
+      throw new AppError(
+        409,
+        'DUPLICATE_COURIER_CODE',
+        'Courier code already exists in your company.',
+      );
+    }
+    throw error;
+  }
+
+  return { id };
+}
+
+export async function updateCourier(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  courierId: string,
+  input: {
+    branchId: string;
+    fullName: string;
+    phone: string;
+    nationalId?: string | null;
+    vehicleType: VehicleType;
+    vehiclePlate?: string | null;
+    status?: 'active' | 'inactive' | 'suspended';
+  },
+  meta: RequestMeta,
+): Promise<void> {
+  assertPermission(auth, 'couriers.write');
+
+  const existing = await db.first<{ id: string }>(
+    `SELECT id FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [courierId, auth.tenantId],
+  );
+  if (!existing) {
+    throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your company.');
+  }
+
+  await assertBranchBelongsToTenant(db, auth.tenantId, input.branchId);
+
+  const now = new Date().toISOString();
+  await db.batch([
+    {
+      sql: `UPDATE couriers
+            SET branch_id = ?, full_name = ?, phone = ?, national_id = ?,
+                vehicle_type = ?, vehicle_plate = ?, status = COALESCE(?, status), updated_at = ?
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      params: [
+        input.branchId,
+        input.fullName,
+        input.phone,
+        input.nationalId ?? null,
+        input.vehicleType,
+        input.vehiclePlate ?? null,
+        input.status ?? null,
+        now,
+        courierId,
+        auth.tenantId,
+      ],
+    },
+    buildAuditStatement({
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'courier.updated',
+      resourceType: 'courier',
+      resourceId: courierId,
+      outcome: 'success',
+      metadata: { branchId: input.branchId, status: input.status ?? null },
+      ipAddress: meta.ipAddress,
+    }),
+  ]);
+}
+
+export async function archiveCourier(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  courierId: string,
+  meta: RequestMeta,
+): Promise<void> {
+  assertPermission(auth, 'couriers.write');
+
+  const existing = await db.first<{ id: string }>(
+    `SELECT id FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [courierId, auth.tenantId],
+  );
+  if (!existing) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'courier.archive',
+      resourceType: 'courier',
+      resourceId: courierId,
+      outcome: 'denied',
+      metadata: { reason: 'not_in_tenant' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your company.');
+  }
+
+  const now = new Date().toISOString();
+  await db.batch([
+    {
+      sql: `UPDATE couriers SET status = 'archived', deleted_at = ?, updated_at = ?
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+      params: [now, now, courierId, auth.tenantId],
+    },
+    buildAuditStatement({
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'courier.archived',
+      resourceType: 'courier',
+      resourceId: courierId,
+      outcome: 'success',
+      ipAddress: meta.ipAddress,
+    }),
+  ]);
+}
+
+export async function listTenantAuditLogs(
+  db: DatabaseAdapter,
+  auth: TenantAuthContext,
+  limit = 60,
+  offset = 0,
+): Promise<AuditLogDTO[]> {
+  assertPermission(auth, 'audit.read');
+
+  const rows = await db.all<{
+    id: string;
+    tenant_id: string | null;
+    actor_type: AuditLogDTO['actorType'];
+    actor_id: string | null;
+    actor_email: string | null;
+    action: string;
+    resource_type: string;
+    resource_id: string | null;
+    outcome: AuditLogDTO['outcome'];
+    metadata_json: string | null;
+    ip_address: string | null;
+    created_at: string;
+  }>(
+    `SELECT
+       id, tenant_id, actor_type, actor_id, actor_email, action,
+       resource_type, resource_id, outcome, metadata_json, ip_address, created_at
+     FROM audit_logs
+     WHERE tenant_id = ?
+     ORDER BY created_at DESC
+     LIMIT ? OFFSET ?`,
+    [auth.tenantId, limit, offset],
+  );
+
+  return rows.map((row) => ({
+    id: row.id,
+    tenantId: row.tenant_id,
+    tenantNameAr: auth.tenantNameAr,
+    actorType: row.actor_type,
+    actorId: row.actor_id,
+    actorEmail: row.actor_email,
+    action: row.action,
+    resourceType: row.resource_type,
+    resourceId: row.resource_id,
+    outcome: row.outcome,
+    metadata: parseMetaJson(row.metadata_json),
+    ipAddress: row.ip_address,
+    createdAt: row.created_at,
+  }));
+}
