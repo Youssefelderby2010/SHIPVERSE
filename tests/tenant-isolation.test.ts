@@ -722,4 +722,336 @@ describe('Tenant Isolation & Authorization Enforcement', () => {
       db.close?.();
     }
   });
+
+  it('enforces unified non-archived dependency policy (including suspended users) and prevents branch archiving races (A.9 concurrency)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    const env = { SHIPVERSE_OWNER_PASSCODE: 'OwnerSecret#2026!', SHIPVERSE_ENV: 'test' };
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+
+      const ownerRes = await handleApiRequest(
+        api('/api/setup/owner', undefined, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        db,
+        env,
+      );
+      const { token: ownerToken } = (await ownerRes.json()) as { token: string };
+
+      const createCo = await handleApiRequest(
+        api('/api/platform/tenants', ownerToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: 'شركة سباق الأرشفة',
+            slug: 'archive-race-co',
+            email: 'race@arch.test',
+            phone: '0503333333',
+            hqCity: 'Riyadh',
+            adminName: 'Admin',
+            adminEmail: 'admin@race.test',
+            adminPassword: 'AlphaPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      const { tenantId, branchId: hqBranchId } = (await createCo.json()) as {
+        tenantId: string;
+        branchId: string;
+      };
+
+      // Raise plan limits so we can create multiple branches/users/couriers for concurrency checks
+      await db.run(
+        `UPDATE tenant_subscriptions SET max_branches = 30, max_users = 30, max_couriers = 30 WHERE tenant_id = ?`,
+        [tenantId],
+      );
+
+      const loginRes = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin@race.test', password: 'AlphaPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      const { token: adminToken } = (await loginRes.json()) as { token: string };
+
+      // 1. HQ archive is blocked with 409 and denied audit log
+      const hqAttempt = await handleApiRequest(
+        api(`/api/tenant/branches/${hqBranchId}`, adminToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(hqAttempt.status).toBe(409);
+      const hqAudit = await db.first<{ outcome: string; metadata_json: string | null }>(
+        `SELECT outcome, metadata_json FROM audit_logs
+         WHERE tenant_id = ? AND action = 'branch.archive' AND resource_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        [tenantId, hqBranchId],
+      );
+      expect(hqAudit?.outcome).toBe('denied');
+      expect(hqAudit?.metadata_json ?? '').toContain('headquarters_protected');
+
+      // 2. Suspended user STILL blocks archiving (unified non-archived policy)
+      const brSuspRes = await handleApiRequest(
+        api('/api/tenant/branches', adminToken, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'SUSP', nameAr: 'فرع موقوف', city: 'Jeddah' }),
+        }),
+        db,
+        env,
+      );
+      const { id: brSuspId } = (await brSuspRes.json()) as { id: string };
+
+      const userRes = await handleApiRequest(
+        api('/api/tenant/users', adminToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Suspended Staff',
+            email: 'susp@race.test',
+            password: 'StaffPassword!2026',
+            branchId: brSuspId,
+            roleCode: 'operations_staff',
+          }),
+        }),
+        db,
+        env,
+      );
+      const { id: suspUserId } = (await userRes.json()) as { id: string };
+
+      const suspendUser = await handleApiRequest(
+        api(`/api/tenant/users/${suspUserId}`, adminToken, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            fullName: 'Suspended Staff',
+            status: 'suspended',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(suspendUser.status).toBe(200);
+
+      const archiveWithSuspended = await handleApiRequest(
+        api(`/api/tenant/branches/${brSuspId}`, adminToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveWithSuspended.status).toBe(409);
+      expect(((await archiveWithSuspended.json()) as { error: string }).error).toBe(
+        'BRANCH_HAS_USERS',
+      );
+      const suspAudit = await db.first<{ outcome: string; metadata_json: string | null }>(
+        `SELECT outcome, metadata_json FROM audit_logs
+         WHERE tenant_id = ? AND action = 'branch.archive' AND resource_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        [tenantId, brSuspId],
+      );
+      expect(suspAudit?.outcome).toBe('denied');
+      expect(suspAudit?.metadata_json ?? '').toContain('branch_has_users');
+
+      // Archiving the suspended user allows archiving the branch without deleting user history
+      const archiveUser = await handleApiRequest(
+        api(`/api/tenant/users/${suspUserId}`, adminToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveUser.status).toBe(200);
+
+      const archiveAfterUserArchived = await handleApiRequest(
+        api(`/api/tenant/branches/${brSuspId}`, adminToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveAfterUserArchived.status).toBe(200);
+
+      const preservedUser = await db.first<{ status: string; deleted_at: string | null }>(
+        `SELECT status, deleted_at FROM users WHERE id = ? AND tenant_id = ?`,
+        [suspUserId, tenantId],
+      );
+      expect(preservedUser?.status).toBe('archived');
+      expect(preservedUser?.deleted_at).not.toBeNull();
+
+      // 3. Suspended courier also blocks archiving; archiving courier unblocks while preserving row
+      const brCurRes = await handleApiRequest(
+        api('/api/tenant/branches', adminToken, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'CSUSP', nameAr: 'فرع مندوب موقوف', city: 'Dammam' }),
+        }),
+        db,
+        env,
+      );
+      const { id: brCurId } = (await brCurRes.json()) as { id: string };
+
+      const courierRes = await handleApiRequest(
+        api('/api/tenant/couriers', adminToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            branchId: brCurId,
+            code: 'CR55',
+            fullName: 'Suspended Courier',
+            phone: '0554445556',
+            vehicleType: 'van',
+          }),
+        }),
+        db,
+        env,
+      );
+      const { id: courierId } = (await courierRes.json()) as { id: string };
+
+      await handleApiRequest(
+        api(`/api/tenant/couriers/${courierId}`, adminToken, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            branchId: brCurId,
+            fullName: 'Suspended Courier',
+            phone: '0554445556',
+            vehicleType: 'van',
+            status: 'suspended',
+          }),
+        }),
+        db,
+        env,
+      );
+
+      const archiveWithSuspCourier = await handleApiRequest(
+        api(`/api/tenant/branches/${brCurId}`, adminToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveWithSuspCourier.status).toBe(409);
+      expect(((await archiveWithSuspCourier.json()) as { error: string }).error).toBe(
+        'BRANCH_HAS_COURIERS',
+      );
+
+      await handleApiRequest(
+        api(`/api/tenant/couriers/${courierId}`, adminToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      const archiveAfterCourierArchived = await handleApiRequest(
+        api(`/api/tenant/branches/${brCurId}`, adminToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveAfterCourierArchived.status).toBe(200);
+      const preservedCourier = await db.first<{ status: string }>(
+        `SELECT status FROM couriers WHERE id = ? AND tenant_id = ?`,
+        [courierId, tenantId],
+      );
+      expect(preservedCourier?.status).toBe('archived');
+
+      // 4. Concurrent duplicate archiveBranch requests: exactly 1 succeeds, 4 fail, 1 success audit
+      const dupBrRes = await handleApiRequest(
+        api('/api/tenant/branches', adminToken, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'DUP', nameAr: 'فرع متزامن', city: 'Hail' }),
+        }),
+        db,
+        env,
+      );
+      const { id: dupBrId } = (await dupBrRes.json()) as { id: string };
+
+      const dupResults = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          handleApiRequest(
+            api(`/api/tenant/branches/${dupBrId}`, adminToken, { method: 'DELETE' }),
+            db,
+            env,
+          ),
+        ),
+      );
+      const dupStatuses = dupResults.map((r) => r.status);
+      expect(dupStatuses.filter((s) => s === 200).length).toBe(1);
+      expect(dupStatuses.filter((s) => s === 404).length).toBe(4);
+
+      const successAudits = await db.first<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM audit_logs
+         WHERE tenant_id = ? AND action = 'branch.archived' AND resource_id = ? AND outcome = 'success'`,
+        [tenantId, dupBrId],
+      );
+      expect(Number(successAudits?.count ?? 0)).toBe(1);
+
+      // 5. Concurrent archive vs createUser/createCourier race: NEVER leave non-archived child on archived branch
+      for (let i = 0; i < 6; i++) {
+        const raceBrRes = await handleApiRequest(
+          api('/api/tenant/branches', adminToken, {
+            method: 'POST',
+            body: JSON.stringify({
+              code: `RC${i}`,
+              nameAr: `فرع سباق ${i}`,
+              city: 'Riyadh',
+            }),
+          }),
+          db,
+          env,
+        );
+        const { id: raceBrId } = (await raceBrRes.json()) as { id: string };
+
+        await Promise.all([
+          handleApiRequest(
+            api(`/api/tenant/branches/${raceBrId}`, adminToken, { method: 'DELETE' }),
+            db,
+            env,
+          ),
+          handleApiRequest(
+            api('/api/tenant/couriers', adminToken, {
+              method: 'POST',
+              body: JSON.stringify({
+                branchId: raceBrId,
+                code: `RCC${i}`,
+                fullName: `Race Courier ${i}`,
+                phone: `055000001${i}`,
+                vehicleType: 'car',
+              }),
+            }),
+            db,
+            env,
+          ),
+          handleApiRequest(
+            api('/api/tenant/users', adminToken, {
+              method: 'POST',
+              body: JSON.stringify({
+                fullName: `Race User ${i}`,
+                email: `race.user.${i}@race.test`,
+                password: 'StaffPassword!2026',
+                branchId: raceBrId,
+                roleCode: 'operations_staff',
+              }),
+            }),
+            db,
+            env,
+          ),
+        ]);
+
+        const brState = await db.first<{ deleted_at: string | null }>(
+          `SELECT deleted_at FROM branches WHERE id = ? AND tenant_id = ?`,
+          [raceBrId, tenantId],
+        );
+        const childUsers = await db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM users
+           WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+          [tenantId, raceBrId],
+        );
+        const childCouriers = await db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM couriers
+           WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL AND status != 'archived'`,
+          [tenantId, raceBrId],
+        );
+        const hasChildren =
+          Number(childUsers?.count ?? 0) > 0 || Number(childCouriers?.count ?? 0) > 0;
+        if (brState?.deleted_at !== null) {
+          expect(hasChildren).toBe(false);
+        }
+      }
+    } finally {
+      db.close?.();
+    }
+  });
 });

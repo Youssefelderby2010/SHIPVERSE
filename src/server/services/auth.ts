@@ -145,17 +145,166 @@ async function checkRateLimit(
   }
 }
 
-async function checkLoginRateLimits(
+interface LoginAttemptReservation {
+  emailAttemptId: string;
+  ipAttemptId: string | null;
+}
+
+async function releaseLoginAttemptSlots(
+  db: DatabaseAdapter,
+  reservation: { emailAttemptId: string | null; ipAttemptId: string | null },
+): Promise<void> {
+  const ids = [reservation.emailAttemptId, reservation.ipAttemptId].filter((id): id is string =>
+    Boolean(id),
+  );
+  if (ids.length === 0) return;
+  await db.batch(
+    ids.map((id) => ({
+      sql: `DELETE FROM auth_attempts WHERE id = ?`,
+      params: [id],
+    })),
+  );
+}
+
+/**
+ * Atomically reserves a failure slot in both the email bucket (max 5 / 15m) and,
+ * when a trusted IP is present, the per-IP bucket (max 10 / 15m) inside a single
+ * transaction before password verification runs. This closes the check-then-insert
+ * race window under concurrent requests on both SQLite and Cloudflare D1 without
+ * requiring any schema migration.
+ *
+ * - On failed authentication, the reserved success=0 row(s) stay as the failure record.
+ * - On successful authentication, the email row is flipped to success=1 and the IP row
+ *   is deleted inside the login success batch.
+ * - On unexpected errors prior to an auth decision, finally() deletes the reservation.
+ */
+async function reserveLoginAttemptSlots(
   db: DatabaseAdapter,
   email: string,
   ipAddress: string | null,
   attemptType: 'tenant_login' | 'platform_login',
-): Promise<void> {
-  await checkRateLimit(db, email, attemptType, RATE_LIMIT_MAX_FAILURES);
+): Promise<LoginAttemptReservation> {
   const trustedIp = ipAddress?.trim() || null;
-  if (trustedIp) {
-    await checkRateLimit(db, `ip:${trustedIp}`, attemptType, LOGIN_IP_RATE_LIMIT_MAX_FAILURES);
+  const now = new Date().toISOString();
+  const windowStart = new Date(Date.now() - RATE_LIMIT_WINDOW_MINUTES * 60 * 1000).toISOString();
+  const emailHash = hashToken(`${attemptType}:${email.toLowerCase()}`);
+  const emailAttemptId = generateId('att');
+
+  if (!trustedIp) {
+    const emailResult = await db.run(
+      `INSERT INTO auth_attempts (id, identifier_hash, ip_address, attempt_type, success, created_at)
+       SELECT ?, ?, NULL, ?, 0, ?
+       WHERE (
+         SELECT COUNT(*)
+         FROM auth_attempts
+         WHERE identifier_hash = ?
+           AND attempt_type = ?
+           AND success = 0
+           AND created_at >= ?
+       ) < ?`,
+      [
+        emailAttemptId,
+        emailHash,
+        attemptType,
+        now,
+        emailHash,
+        attemptType,
+        windowStart,
+        RATE_LIMIT_MAX_FAILURES,
+      ],
+    );
+    if ((emailResult.changes ?? 0) === 0) {
+      throw new AppError(
+        429,
+        'TOO_MANY_ATTEMPTS',
+        'Too many failed attempts. Please wait 15 minutes before trying again.',
+      );
+    }
+    return { emailAttemptId, ipAttemptId: null };
   }
+
+  const ipHash = hashToken(`${attemptType}:ip:${trustedIp}`);
+  const ipAttemptId = generateId('att');
+  const results = await db.batch([
+    {
+      sql: `INSERT INTO auth_attempts (id, identifier_hash, ip_address, attempt_type, success, created_at)
+            SELECT ?, ?, ?, ?, 0, ?
+            WHERE (
+              SELECT COUNT(*)
+              FROM auth_attempts
+              WHERE identifier_hash = ?
+                AND attempt_type = ?
+                AND success = 0
+                AND created_at >= ?
+            ) < ?
+            AND (
+              SELECT COUNT(*)
+              FROM auth_attempts
+              WHERE identifier_hash = ?
+                AND attempt_type = ?
+                AND success = 0
+                AND created_at >= ?
+            ) < ?`,
+      params: [
+        emailAttemptId,
+        emailHash,
+        trustedIp,
+        attemptType,
+        now,
+        emailHash,
+        attemptType,
+        windowStart,
+        RATE_LIMIT_MAX_FAILURES,
+        ipHash,
+        attemptType,
+        windowStart,
+        LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
+      ],
+    },
+    {
+      sql: `INSERT INTO auth_attempts (id, identifier_hash, ip_address, attempt_type, success, created_at)
+            SELECT ?, ?, ?, ?, 0, ?
+            WHERE EXISTS (SELECT 1 FROM auth_attempts WHERE id = ?)
+              AND (
+                SELECT COUNT(*)
+                FROM auth_attempts
+                WHERE identifier_hash = ?
+                  AND attempt_type = ?
+                  AND success = 0
+                  AND created_at >= ?
+              ) < ?`,
+      params: [
+        ipAttemptId,
+        ipHash,
+        trustedIp,
+        attemptType,
+        now,
+        emailAttemptId,
+        ipHash,
+        attemptType,
+        windowStart,
+        LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
+      ],
+    },
+  ]);
+
+  const emailReserved = (results[0]?.changes ?? 0) > 0;
+  const ipReserved = (results[1]?.changes ?? 0) > 0;
+  if (!emailReserved || !ipReserved) {
+    if (emailReserved || ipReserved) {
+      await releaseLoginAttemptSlots(db, {
+        emailAttemptId: emailReserved ? emailAttemptId : null,
+        ipAttemptId: ipReserved ? ipAttemptId : null,
+      });
+    }
+    throw new AppError(
+      429,
+      'TOO_MANY_ATTEMPTS',
+      'Too many failed attempts. Please wait 15 minutes before trying again.',
+    );
+  }
+
+  return { emailAttemptId, ipAttemptId };
 }
 
 async function recordAttempt(
@@ -177,19 +326,6 @@ async function recordAttempt(
       new Date().toISOString(),
     ],
   );
-}
-
-async function recordLoginFailure(
-  db: DatabaseAdapter,
-  email: string,
-  ipAddress: string | null,
-  attemptType: 'tenant_login' | 'platform_login',
-): Promise<void> {
-  const trustedIp = ipAddress?.trim() || null;
-  await recordAttempt(db, email, attemptType, false, trustedIp);
-  if (trustedIp) {
-    await recordAttempt(db, `ip:${trustedIp}`, attemptType, false, trustedIp);
-  }
 }
 
 async function loadPlatformPermissions(db: DatabaseAdapter, roleCode: string): Promise<string[]> {
@@ -525,92 +661,125 @@ export async function loginPlatformUser(
   input: { email: string; password: string },
   meta: RequestMeta,
 ): Promise<{ token: string; user: SessionUserInfo }> {
-  await checkLoginRateLimits(db, input.email, meta.ipAddress, 'platform_login');
-
-  const user = await db.first<{
-    id: string;
-    email: string;
-    full_name: string;
-    password_hash: string;
-    role: string;
-    is_primary_owner: number;
-    status: string;
-  }>(
-    `SELECT id, email, full_name, password_hash, role, is_primary_owner, status
-     FROM platform_users
-     WHERE email = ? AND deleted_at IS NULL`,
-    [input.email],
+  const reservation = await reserveLoginAttemptSlots(
+    db,
+    input.email,
+    meta.ipAddress,
+    'platform_login',
   );
+  let keepReservation = false;
 
-  const valid = user ? await verifyPassword(input.password, user.password_hash) : false;
-  if (!user || !valid || user.status !== 'active') {
-    await recordLoginFailure(db, input.email, meta.ipAddress, 'platform_login');
-    await writeAuditLog(db, {
-      actorType: 'platform',
-      actorId: user?.id ?? null,
-      actorEmail: input.email,
-      action: 'auth.platform_login',
-      resourceType: 'session',
-      outcome: 'denied',
-      metadata: {
-        reason: !user ? 'not_found' : user.status !== 'active' ? 'inactive' : 'bad_password',
+  try {
+    const user = await db.first<{
+      id: string;
+      email: string;
+      full_name: string;
+      password_hash: string;
+      role: string;
+      is_primary_owner: number;
+      status: string;
+    }>(
+      `SELECT id, email, full_name, password_hash, role, is_primary_owner, status
+       FROM platform_users
+       WHERE email = ? AND deleted_at IS NULL`,
+      [input.email],
+    );
+
+    const valid = user ? await verifyPassword(input.password, user.password_hash) : false;
+    if (!user || !valid || user.status !== 'active') {
+      keepReservation = true;
+      await writeAuditLog(db, {
+        actorType: 'platform',
+        actorId: user?.id ?? null,
+        actorEmail: input.email,
+        action: 'auth.platform_login',
+        resourceType: 'session',
+        outcome: 'denied',
+        metadata: {
+          reason: !user ? 'not_found' : user.status !== 'active' ? 'inactive' : 'bad_password',
+        },
+        ipAddress: meta.ipAddress,
+      });
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+    const sessionId = generateId('ses');
+    const rawToken = generateSessionToken();
+    const tokenHash = hashToken(rawToken);
+
+    const successStatements: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
+      {
+        sql: `UPDATE platform_users SET last_login_at = ?, updated_at = ? WHERE id = ?`,
+        params: [now, now, user.id],
       },
-      ipAddress: meta.ipAddress,
-    });
-    throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+      {
+        sql: `INSERT INTO sessions (
+          id, token_hash, subject_type, subject_id, tenant_id,
+          ip_address, user_agent, created_at, expires_at, last_seen_at
+        ) VALUES (?, ?, 'platform', ?, NULL, ?, ?, ?, ?, ?)`,
+        params: [
+          sessionId,
+          tokenHash,
+          user.id,
+          meta.ipAddress,
+          meta.userAgent,
+          now,
+          expiresAt,
+          now,
+        ],
+      },
+      buildAuditStatement({
+        actorType: 'platform',
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'auth.platform_login',
+        resourceType: 'session',
+        resourceId: sessionId,
+        outcome: 'success',
+        ipAddress: meta.ipAddress,
+      }),
+      {
+        sql: `UPDATE auth_attempts SET success = 1 WHERE id = ?`,
+        params: [reservation.emailAttemptId],
+      },
+    ];
+    if (reservation.ipAttemptId) {
+      successStatements.push({
+        sql: `DELETE FROM auth_attempts WHERE id = ?`,
+        params: [reservation.ipAttemptId],
+      });
+    }
+
+    await db.batch(successStatements);
+    keepReservation = true;
+
+    const permissions = await loadPlatformPermissions(db, user.role);
+
+    return {
+      token: rawToken,
+      user: {
+        subjectType: 'platform',
+        id: user.id,
+        email: user.email,
+        fullName: user.full_name,
+        role: user.role,
+        isPrimaryOwner: user.is_primary_owner === 1,
+        tenantId: null,
+        tenantNameAr: null,
+        tenantNameEn: null,
+        tenantSlug: null,
+        tenantStatus: null,
+        permissions,
+        expiresAt,
+      },
+    };
+  } finally {
+    if (!keepReservation) {
+      await releaseLoginAttemptSlots(db, reservation);
+    }
   }
-
-  const now = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-  const sessionId = generateId('ses');
-  const rawToken = generateSessionToken();
-  const tokenHash = hashToken(rawToken);
-
-  await db.batch([
-    {
-      sql: `UPDATE platform_users SET last_login_at = ?, updated_at = ? WHERE id = ?`,
-      params: [now, now, user.id],
-    },
-    {
-      sql: `INSERT INTO sessions (
-        id, token_hash, subject_type, subject_id, tenant_id,
-        ip_address, user_agent, created_at, expires_at, last_seen_at
-      ) VALUES (?, ?, 'platform', ?, NULL, ?, ?, ?, ?, ?)`,
-      params: [sessionId, tokenHash, user.id, meta.ipAddress, meta.userAgent, now, expiresAt, now],
-    },
-    buildAuditStatement({
-      actorType: 'platform',
-      actorId: user.id,
-      actorEmail: user.email,
-      action: 'auth.platform_login',
-      resourceType: 'session',
-      resourceId: sessionId,
-      outcome: 'success',
-      ipAddress: meta.ipAddress,
-    }),
-  ]);
-
-  await recordAttempt(db, input.email, 'platform_login', true, meta.ipAddress);
-  const permissions = await loadPlatformPermissions(db, user.role);
-
-  return {
-    token: rawToken,
-    user: {
-      subjectType: 'platform',
-      id: user.id,
-      email: user.email,
-      fullName: user.full_name,
-      role: user.role,
-      isPrimaryOwner: user.is_primary_owner === 1,
-      tenantId: null,
-      tenantNameAr: null,
-      tenantNameEn: null,
-      tenantSlug: null,
-      tenantStatus: null,
-      permissions,
-      expiresAt,
-    },
-  };
 }
 
 export async function loginTenantUser(
@@ -618,136 +787,159 @@ export async function loginTenantUser(
   input: { email: string; password: string },
   meta: RequestMeta,
 ): Promise<{ token: string; user: SessionUserInfo }> {
-  await checkLoginRateLimits(db, input.email, meta.ipAddress, 'tenant_login');
-
-  const user = await db.first<{
-    id: string;
-    tenant_id: string;
-    branch_id: string | null;
-    email: string;
-    full_name: string;
-    password_hash: string;
-    status: string;
-    tenant_status: TenantStatus;
-    tenant_name_ar: string;
-    tenant_name_en: string | null;
-    tenant_slug: string;
-    tenant_deleted_at: string | null;
-  }>(
-    `SELECT
-       u.id, u.tenant_id, u.branch_id, u.email, u.full_name, u.password_hash, u.status,
-       t.status AS tenant_status, t.name_ar AS tenant_name_ar,
-       t.name_en AS tenant_name_en, t.slug AS tenant_slug,
-       t.deleted_at AS tenant_deleted_at
-     FROM users u
-     INNER JOIN tenants t ON t.id = u.tenant_id
-     WHERE u.email = ? AND u.deleted_at IS NULL`,
-    [input.email],
-  );
-
-  const valid = user ? await verifyPassword(input.password, user.password_hash) : false;
-  if (!user || !valid) {
-    await recordLoginFailure(db, input.email, meta.ipAddress, 'tenant_login');
-    await writeAuditLog(db, {
-      tenantId: user?.tenant_id ?? null,
-      actorType: 'tenant',
-      actorId: user?.id ?? null,
-      actorEmail: input.email,
-      action: 'auth.tenant_login',
-      resourceType: 'session',
-      outcome: 'denied',
-      metadata: { reason: 'invalid_credentials' },
-      ipAddress: meta.ipAddress,
-    });
-    throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
-  }
-
-  if (
-    user.status !== 'active' ||
-    user.tenant_deleted_at !== null ||
-    user.tenant_status !== 'active'
-  ) {
-    await recordLoginFailure(db, input.email, meta.ipAddress, 'tenant_login');
-    await writeAuditLog(db, {
-      tenantId: user.tenant_id,
-      actorType: 'tenant',
-      actorId: user.id,
-      actorEmail: user.email,
-      action: 'auth.tenant_login',
-      resourceType: 'session',
-      outcome: 'denied',
-      metadata: { userStatus: user.status, tenantStatus: user.tenant_status },
-      ipAddress: meta.ipAddress,
-    });
-    throw new AppError(403, 'ACCOUNT_UNAVAILABLE', 'Account or company is currently suspended.');
-  }
-
-  const { roleCode, permissions } = await loadTenantUserRoleAndPermissions(
+  const reservation = await reserveLoginAttemptSlots(
     db,
-    user.tenant_id,
-    user.id,
+    input.email,
+    meta.ipAddress,
+    'tenant_login',
   );
-  const now = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-  const sessionId = generateId('ses');
-  const rawToken = generateSessionToken();
-  const tokenHash = hashToken(rawToken);
+  let keepReservation = false;
 
-  await db.batch([
-    {
-      sql: `UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?`,
-      params: [now, now, user.id, user.tenant_id],
-    },
-    {
-      sql: `INSERT INTO sessions (
-        id, token_hash, subject_type, subject_id, tenant_id,
-        ip_address, user_agent, created_at, expires_at, last_seen_at
-      ) VALUES (?, ?, 'tenant', ?, ?, ?, ?, ?, ?, ?)`,
-      params: [
-        sessionId,
-        tokenHash,
-        user.id,
-        user.tenant_id,
-        meta.ipAddress,
-        meta.userAgent,
-        now,
+  try {
+    const user = await db.first<{
+      id: string;
+      tenant_id: string;
+      branch_id: string | null;
+      email: string;
+      full_name: string;
+      password_hash: string;
+      status: string;
+      tenant_status: TenantStatus;
+      tenant_name_ar: string;
+      tenant_name_en: string | null;
+      tenant_slug: string;
+      tenant_deleted_at: string | null;
+    }>(
+      `SELECT
+         u.id, u.tenant_id, u.branch_id, u.email, u.full_name, u.password_hash, u.status,
+         t.status AS tenant_status, t.name_ar AS tenant_name_ar,
+         t.name_en AS tenant_name_en, t.slug AS tenant_slug,
+         t.deleted_at AS tenant_deleted_at
+       FROM users u
+       INNER JOIN tenants t ON t.id = u.tenant_id
+       WHERE u.email = ? AND u.deleted_at IS NULL`,
+      [input.email],
+    );
+
+    const valid = user ? await verifyPassword(input.password, user.password_hash) : false;
+    if (!user || !valid) {
+      keepReservation = true;
+      await writeAuditLog(db, {
+        tenantId: user?.tenant_id ?? null,
+        actorType: 'tenant',
+        actorId: user?.id ?? null,
+        actorEmail: input.email,
+        action: 'auth.tenant_login',
+        resourceType: 'session',
+        outcome: 'denied',
+        metadata: { reason: 'invalid_credentials' },
+        ipAddress: meta.ipAddress,
+      });
+      throw new AppError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    if (
+      user.status !== 'active' ||
+      user.tenant_deleted_at !== null ||
+      user.tenant_status !== 'active'
+    ) {
+      keepReservation = true;
+      await writeAuditLog(db, {
+        tenantId: user.tenant_id,
+        actorType: 'tenant',
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'auth.tenant_login',
+        resourceType: 'session',
+        outcome: 'denied',
+        metadata: { userStatus: user.status, tenantStatus: user.tenant_status },
+        ipAddress: meta.ipAddress,
+      });
+      throw new AppError(403, 'ACCOUNT_UNAVAILABLE', 'Account or company is currently suspended.');
+    }
+
+    const { roleCode, permissions } = await loadTenantUserRoleAndPermissions(
+      db,
+      user.tenant_id,
+      user.id,
+    );
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+    const sessionId = generateId('ses');
+    const rawToken = generateSessionToken();
+    const tokenHash = hashToken(rawToken);
+
+    const successStatements: Array<{ sql: string; params: ReadonlyArray<string | null> }> = [
+      {
+        sql: `UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?`,
+        params: [now, now, user.id, user.tenant_id],
+      },
+      {
+        sql: `INSERT INTO sessions (
+          id, token_hash, subject_type, subject_id, tenant_id,
+          ip_address, user_agent, created_at, expires_at, last_seen_at
+        ) VALUES (?, ?, 'tenant', ?, ?, ?, ?, ?, ?, ?)`,
+        params: [
+          sessionId,
+          tokenHash,
+          user.id,
+          user.tenant_id,
+          meta.ipAddress,
+          meta.userAgent,
+          now,
+          expiresAt,
+          now,
+        ],
+      },
+      buildAuditStatement({
+        tenantId: user.tenant_id,
+        actorType: 'tenant',
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'auth.tenant_login',
+        resourceType: 'session',
+        resourceId: sessionId,
+        outcome: 'success',
+        ipAddress: meta.ipAddress,
+      }),
+      {
+        sql: `UPDATE auth_attempts SET success = 1 WHERE id = ?`,
+        params: [reservation.emailAttemptId],
+      },
+    ];
+    if (reservation.ipAttemptId) {
+      successStatements.push({
+        sql: `DELETE FROM auth_attempts WHERE id = ?`,
+        params: [reservation.ipAttemptId],
+      });
+    }
+
+    await db.batch(successStatements);
+    keepReservation = true;
+
+    return {
+      token: rawToken,
+      user: {
+        subjectType: 'tenant',
+        id: user.id,
+        email: user.email,
+        fullName: user.full_name,
+        role: roleCode,
+        tenantId: user.tenant_id,
+        branchId: user.branch_id,
+        tenantNameAr: user.tenant_name_ar,
+        tenantNameEn: user.tenant_name_en,
+        tenantSlug: user.tenant_slug,
+        tenantStatus: user.tenant_status,
+        permissions,
         expiresAt,
-        now,
-      ],
-    },
-    buildAuditStatement({
-      tenantId: user.tenant_id,
-      actorType: 'tenant',
-      actorId: user.id,
-      actorEmail: user.email,
-      action: 'auth.tenant_login',
-      resourceType: 'session',
-      resourceId: sessionId,
-      outcome: 'success',
-      ipAddress: meta.ipAddress,
-    }),
-  ]);
-
-  await recordAttempt(db, input.email, 'tenant_login', true, meta.ipAddress);
-
-  return {
-    token: rawToken,
-    user: {
-      subjectType: 'tenant',
-      id: user.id,
-      email: user.email,
-      fullName: user.full_name,
-      role: roleCode,
-      tenantId: user.tenant_id,
-      branchId: user.branch_id,
-      tenantNameAr: user.tenant_name_ar,
-      tenantNameEn: user.tenant_name_en,
-      tenantSlug: user.tenant_slug,
-      tenantStatus: user.tenant_status,
-      permissions,
-      expiresAt,
-    },
-  };
+      },
+    };
+  } finally {
+    if (!keepReservation) {
+      await releaseLoginAttemptSlots(db, reservation);
+    }
+  }
 }
 
 export async function resolveSession(

@@ -942,4 +942,181 @@ describe('Authentication, scrypt & Owner Bootstrap Security', () => {
       db.close?.();
     }
   });
+
+  it('enforces concurrent IP and email rate limits atomically and keeps platform_login and tenant_login isolated (A.8 concurrency)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'StrongPasscode#2026', SHIPVERSE_ENV: 'test' };
+      const testSecretPassword = 'WrongSecretPassword!2026';
+
+      const ownerRes = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        db,
+        env,
+      );
+      const { token: ownerToken } = (await ownerRes.json()) as { token: string };
+
+      await handleApiRequest(
+        req('/api/platform/tenants', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerToken}` },
+          body: JSON.stringify({
+            nameAr: 'شركة تزامن',
+            slug: 'concurrent-rl-co',
+            email: 'info@crl.test',
+            phone: '0500000002',
+            hqCity: 'Riyadh',
+            adminName: 'Admin',
+            adminEmail: 'admin@crl.test',
+            adminPassword: 'AdminPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+
+      // 1. 20 concurrent platform_login failures from same IP with distinct emails & spoofed XFF
+      const sharedIp = '203.0.113.77';
+      const platformBurst = await Promise.all(
+        Array.from({ length: 20 }, (_, i) =>
+          handleApiRequest(
+            req('/api/auth/platform/login', {
+              method: 'POST',
+              headers: {
+                'cf-connecting-ip': sharedIp,
+                'x-forwarded-for': `10.10.0.${i + 1}`,
+              },
+              body: JSON.stringify({
+                email: `plat-spray-${i}@shipverse.test`,
+                password: testSecretPassword,
+              }),
+            }),
+            db,
+            env,
+          ),
+        ),
+      );
+      const platformStatuses = platformBurst.map((r) => r.status);
+      expect(platformStatuses.filter((s) => s === 401).length).toBe(
+        LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
+      );
+      expect(platformStatuses.filter((s) => s === 429).length).toBe(
+        20 - LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
+      );
+
+      const platformIpRows = await db.first<{ count: number }>(
+        `SELECT COUNT(*) AS count
+         FROM auth_attempts
+         WHERE identifier_hash = ? AND attempt_type = 'platform_login' AND success = 0`,
+        [hashToken(`platform_login:ip:${sharedIp}`)],
+      );
+      expect(Number(platformIpRows?.count ?? 0)).toBe(LOGIN_IP_RATE_LIMIT_MAX_FAILURES);
+
+      // 2. tenant_login on the EXACT same IP remains independent and enforces its own atomic cap
+      const tenantBurst = await Promise.all(
+        Array.from({ length: 15 }, (_, i) =>
+          handleApiRequest(
+            req('/api/auth/tenant/login', {
+              method: 'POST',
+              headers: {
+                'cf-connecting-ip': sharedIp,
+                'x-forwarded-for': `172.16.1.${i + 1}`,
+              },
+              body: JSON.stringify({
+                email: `tenant-spray-${i}@crl.test`,
+                password: testSecretPassword,
+              }),
+            }),
+            db,
+            env,
+          ),
+        ),
+      );
+      const tenantStatuses = tenantBurst.map((r) => r.status);
+      expect(tenantStatuses.filter((s) => s === 401).length).toBe(LOGIN_IP_RATE_LIMIT_MAX_FAILURES);
+      expect(tenantStatuses.filter((s) => s === 429).length).toBe(
+        15 - LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
+      );
+
+      const tenantIpRows = await db.first<{ count: number }>(
+        `SELECT COUNT(*) AS count
+         FROM auth_attempts
+         WHERE identifier_hash = ? AND attempt_type = 'tenant_login' AND success = 0`,
+        [hashToken(`tenant_login:ip:${sharedIp}`)],
+      );
+      expect(Number(tenantIpRows?.count ?? 0)).toBe(LOGIN_IP_RATE_LIMIT_MAX_FAILURES);
+
+      // 3. Concurrent email cap (12 simultaneous attempts from 12 distinct IPs -> strictly 5 x 401, 7 x 429)
+      const emailBurst = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          handleApiRequest(
+            req('/api/auth/tenant/login', {
+              method: 'POST',
+              headers: { 'cf-connecting-ip': `198.51.100.${i + 10}` },
+              body: JSON.stringify({
+                email: 'same-target@crl.test',
+                password: testSecretPassword,
+              }),
+            }),
+            db,
+            env,
+          ),
+        ),
+      );
+      const emailStatuses = emailBurst.map((r) => r.status);
+      expect(emailStatuses.filter((s) => s === 401).length).toBe(5);
+      expect(emailStatuses.filter((s) => s === 429).length).toBe(7);
+
+      // 4. Missing IP must NOT trigger a shared global lockout across different emails
+      const noIpBurst = await Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          handleApiRequest(
+            req('/api/auth/tenant/login', {
+              method: 'POST',
+              body: JSON.stringify({
+                email: `no-ip-${i}@crl.test`,
+                password: testSecretPassword,
+              }),
+            }),
+            db,
+            env,
+          ),
+        ),
+      );
+      expect(noIpBurst.every((r) => r.status === 401)).toBe(true);
+
+      const validNoIp = await handleApiRequest(
+        req('/api/auth/tenant/login', {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin@crl.test', password: 'AdminPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(validNoIp.status).toBe(200);
+
+      // 5. Verify spoofed X-Forwarded-For values and passwords are never persisted in auth_attempts
+      const allAttempts = await db.all<{
+        identifier_hash: string;
+        ip_address: string | null;
+      }>(`SELECT identifier_hash, ip_address FROM auth_attempts`);
+      for (const row of allAttempts) {
+        expect(row.identifier_hash).not.toContain(testSecretPassword);
+        expect(row.identifier_hash).not.toContain('AdminPassword!2026');
+        expect(row.ip_address ?? '').not.toMatch(/^10\.10\.0\./);
+        expect(row.ip_address ?? '').not.toMatch(/^172\.16\.1\./);
+      }
+    } finally {
+      db.close?.();
+    }
+  });
 });

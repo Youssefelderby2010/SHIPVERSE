@@ -1,7 +1,12 @@
 import type { DatabaseAdapter } from '../db/types.ts';
 import { AppError, isConstraintError } from '../errors.ts';
 import { generateId, hashPassword } from '../security/crypto.ts';
-import { buildAuditStatement, writeAuditLog } from './audit.ts';
+import {
+  buildAuditStatement,
+  sanitizeAuditMetadata,
+  writeAuditLog,
+  type AuditEntry,
+} from './audit.ts';
 import { assertPermission, type RequestMeta, type TenantAuthContext } from './auth.ts';
 import type {
   AuditLogDTO,
@@ -25,6 +30,52 @@ function parseMetaJson(raw: string | null): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Unified branch archiving dependency policy (A.9):
+ * Any non-archived user (`deleted_at IS NULL AND status != 'archived'`, covering
+ * 'active', 'invited', and 'suspended') blocks branch archiving so suspended or
+ * invited accounts are never orphaned on an archived branch when later reactivated.
+ * The same rule applies to non-archived couriers ('active', 'inactive', 'suspended').
+ * Archived records (`status = 'archived'` or `deleted_at IS NOT NULL`) are preserved
+ * intact and do not block archiving.
+ */
+const BLOCKING_USER_CONDITION = `deleted_at IS NULL AND status != 'archived'`;
+const BLOCKING_COURIER_CONDITION = `deleted_at IS NULL AND status != 'archived'`;
+
+function buildConditionalAuditStatement(
+  entry: AuditEntry,
+  whereClause: string,
+  whereParams: ReadonlyArray<string | null> = [],
+) {
+  const safeMeta = sanitizeAuditMetadata(entry.metadata);
+  return {
+    sql: `
+      INSERT INTO audit_logs (
+        id, tenant_id, actor_type, actor_id, actor_email,
+        action, resource_type, resource_id, outcome,
+        metadata_json, ip_address, created_at
+      )
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE ${whereClause}
+    `,
+    params: [
+      generateId('aud'),
+      entry.tenantId ?? null,
+      entry.actorType,
+      entry.actorId ?? null,
+      entry.actorEmail ?? null,
+      entry.action,
+      entry.resourceType,
+      entry.resourceId ?? null,
+      entry.outcome ?? 'success',
+      safeMeta ? JSON.stringify(safeMeta) : null,
+      entry.ipAddress ?? null,
+      new Date().toISOString(),
+      ...whereParams,
+    ] as const,
+  };
 }
 
 /**
@@ -508,11 +559,61 @@ export async function archiveBranch(
     );
   }
 
-  const activeUsers = await db.first<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
-    [auth.tenantId, branchId],
-  );
-  if (Number(activeUsers?.count ?? 0) > 0) {
+  // Atomic check-and-archive inside a single transaction batch (SQLite & Cloudflare D1).
+  // Guards against concurrent user/courier creation or duplicate archive requests.
+  const now = new Date().toISOString();
+  const [archiveResult] = await db.batch([
+    {
+      sql: `UPDATE branches
+            SET status = 'archived', deleted_at = ?, updated_at = ?
+            WHERE id = ?
+              AND tenant_id = ?
+              AND deleted_at IS NULL
+              AND is_headquarters = 0
+              AND NOT EXISTS (
+                SELECT 1 FROM users
+                WHERE users.tenant_id = branches.tenant_id
+                  AND users.branch_id = branches.id
+                  AND ${BLOCKING_USER_CONDITION}
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM couriers
+                WHERE couriers.tenant_id = branches.tenant_id
+                  AND couriers.branch_id = branches.id
+                  AND ${BLOCKING_COURIER_CONDITION}
+              )`,
+      params: [now, now, branchId, auth.tenantId],
+    },
+    buildConditionalAuditStatement(
+      {
+        tenantId: auth.tenantId,
+        actorType: 'tenant',
+        actorId: auth.userId,
+        actorEmail: auth.email,
+        action: 'branch.archived',
+        resourceType: 'branch',
+        resourceId: branchId,
+        outcome: 'success',
+        ipAddress: meta.ipAddress,
+      },
+      `changes() > 0`,
+    ),
+  ]);
+
+  if ((archiveResult?.changes ?? 0) === 1) {
+    return;
+  }
+
+  // Diagnose why the atomic archive declined so we return the exact status & audit reason.
+  const currentBranch = await db.first<{
+    id: string;
+    is_headquarters: number;
+    deleted_at: string | null;
+  }>(`SELECT id, is_headquarters, deleted_at FROM branches WHERE id = ? AND tenant_id = ?`, [
+    branchId,
+    auth.tenantId,
+  ]);
+  if (!currentBranch || currentBranch.deleted_at !== null) {
     await writeAuditLog(db, {
       tenantId: auth.tenantId,
       actorType: 'tenant',
@@ -522,21 +623,65 @@ export async function archiveBranch(
       resourceType: 'branch',
       resourceId: branchId,
       outcome: 'denied',
-      metadata: { reason: 'branch_has_users' },
+      metadata: { reason: currentBranch ? 'already_archived' : 'not_in_tenant' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+  }
+
+  if (currentBranch.is_headquarters === 1) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archive',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'headquarters_protected' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(
+      409,
+      'CANNOT_ARCHIVE_HEADQUARTERS',
+      'Cannot archive the headquarters branch.',
+    );
+  }
+
+  const blockingUsers = await db.first<{ count: number }>(
+    `SELECT COUNT(*) AS count
+     FROM users
+     WHERE tenant_id = ? AND branch_id = ? AND ${BLOCKING_USER_CONDITION}`,
+    [auth.tenantId, branchId],
+  );
+  if (Number(blockingUsers?.count ?? 0) > 0) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archive',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'branch_has_users', blockingCount: Number(blockingUsers?.count ?? 0) },
       ipAddress: meta.ipAddress,
     });
     throw new AppError(
       409,
       'BRANCH_HAS_USERS',
-      'Cannot archive a branch that still has active users assigned.',
+      'Cannot archive a branch that still has non-archived users (active, invited, or suspended) assigned.',
     );
   }
 
-  const activeCouriers = await db.first<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
+  const blockingCouriers = await db.first<{ count: number }>(
+    `SELECT COUNT(*) AS count
+     FROM couriers
+     WHERE tenant_id = ? AND branch_id = ? AND ${BLOCKING_COURIER_CONDITION}`,
     [auth.tenantId, branchId],
   );
-  if (Number(activeCouriers?.count ?? 0) > 0) {
+  if (Number(blockingCouriers?.count ?? 0) > 0) {
     await writeAuditLog(db, {
       tenantId: auth.tenantId,
       actorType: 'tenant',
@@ -546,35 +691,36 @@ export async function archiveBranch(
       resourceType: 'branch',
       resourceId: branchId,
       outcome: 'denied',
-      metadata: { reason: 'branch_has_couriers' },
+      metadata: {
+        reason: 'branch_has_couriers',
+        blockingCount: Number(blockingCouriers?.count ?? 0),
+      },
       ipAddress: meta.ipAddress,
     });
     throw new AppError(
       409,
       'BRANCH_HAS_COURIERS',
-      'Cannot archive a branch that still has active couriers assigned.',
+      'Cannot archive a branch that still has non-archived couriers (active, inactive, or suspended) assigned.',
     );
   }
 
-  const now = new Date().toISOString();
-  await db.batch([
-    {
-      sql: `UPDATE branches SET status = 'archived', deleted_at = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
-      params: [now, now, branchId, auth.tenantId],
-    },
-    buildAuditStatement({
-      tenantId: auth.tenantId,
-      actorType: 'tenant',
-      actorId: auth.userId,
-      actorEmail: auth.email,
-      action: 'branch.archived',
-      resourceType: 'branch',
-      resourceId: branchId,
-      outcome: 'success',
-      ipAddress: meta.ipAddress,
-    }),
-  ]);
+  await writeAuditLog(db, {
+    tenantId: auth.tenantId,
+    actorType: 'tenant',
+    actorId: auth.userId,
+    actorEmail: auth.email,
+    action: 'branch.archive',
+    resourceType: 'branch',
+    resourceId: branchId,
+    outcome: 'denied',
+    metadata: { reason: 'archive_conflict' },
+    ipAddress: meta.ipAddress,
+  });
+  throw new AppError(
+    409,
+    'BRANCH_ARCHIVE_CONFLICT',
+    'Branch could not be archived due to a concurrent update. Please try again.',
+  );
 }
 
 export async function listTenantRoles(
@@ -750,41 +896,102 @@ export async function createTenantUser(
   const passwordHash = await hashPassword(input.password);
 
   try {
-    await db.batch([
-      {
-        sql: `INSERT INTO users (
-          id, tenant_id, branch_id, email, full_name, phone, password_hash, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-        params: [
-          userId,
-          auth.tenantId,
-          input.branchId || null,
-          input.email,
-          input.fullName,
-          input.phone || null,
-          passwordHash,
-          now,
-          now,
-        ],
-      },
-      {
-        sql: `INSERT INTO user_roles (id, tenant_id, user_id, role_id, assigned_by, created_at)
-              VALUES (?, ?, ?, ?, ?, ?)`,
-        params: [userRoleId, auth.tenantId, userId, role.id, auth.userId, now],
-      },
-      buildAuditStatement({
-        tenantId: auth.tenantId,
-        actorType: 'tenant',
-        actorId: auth.userId,
-        actorEmail: auth.email,
-        action: 'user.created',
-        resourceType: 'user',
-        resourceId: userId,
-        outcome: 'success',
-        metadata: { email: input.email, roleCode: input.roleCode },
-        ipAddress: meta.ipAddress,
-      }),
-    ]);
+    if (input.branchId) {
+      const [userInsert] = await db.batch([
+        {
+          sql: `INSERT INTO users (
+            id, tenant_id, branch_id, email, full_name, phone, password_hash, status, created_at, updated_at
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM branches
+            WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'
+          )`,
+          params: [
+            userId,
+            auth.tenantId,
+            input.branchId,
+            input.email,
+            input.fullName,
+            input.phone || null,
+            passwordHash,
+            now,
+            now,
+            input.branchId,
+            auth.tenantId,
+          ],
+        },
+        {
+          sql: `INSERT INTO user_roles (id, tenant_id, user_id, role_id, assigned_by, created_at)
+                SELECT ?, ?, ?, ?, ?, ?
+                WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND tenant_id = ?)`,
+          params: [
+            userRoleId,
+            auth.tenantId,
+            userId,
+            role.id,
+            auth.userId,
+            now,
+            userId,
+            auth.tenantId,
+          ],
+        },
+        buildConditionalAuditStatement(
+          {
+            tenantId: auth.tenantId,
+            actorType: 'tenant',
+            actorId: auth.userId,
+            actorEmail: auth.email,
+            action: 'user.created',
+            resourceType: 'user',
+            resourceId: userId,
+            outcome: 'success',
+            metadata: { email: input.email, roleCode: input.roleCode },
+            ipAddress: meta.ipAddress,
+          },
+          `EXISTS (SELECT 1 FROM users WHERE id = ? AND tenant_id = ?)`,
+          [userId, auth.tenantId],
+        ),
+      ]);
+      if ((userInsert?.changes ?? 0) === 0) {
+        throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+      }
+    } else {
+      await db.batch([
+        {
+          sql: `INSERT INTO users (
+            id, tenant_id, branch_id, email, full_name, phone, password_hash, status, created_at, updated_at
+          ) VALUES (?, ?, NULL, ?, ?, ?, ?, 'active', ?, ?)`,
+          params: [
+            userId,
+            auth.tenantId,
+            input.email,
+            input.fullName,
+            input.phone || null,
+            passwordHash,
+            now,
+            now,
+          ],
+        },
+        {
+          sql: `INSERT INTO user_roles (id, tenant_id, user_id, role_id, assigned_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)`,
+          params: [userRoleId, auth.tenantId, userId, role.id, auth.userId, now],
+        },
+        buildAuditStatement({
+          tenantId: auth.tenantId,
+          actorType: 'tenant',
+          actorId: auth.userId,
+          actorEmail: auth.email,
+          action: 'user.created',
+          resourceType: 'user',
+          resourceId: userId,
+          outcome: 'success',
+          metadata: { email: input.email, roleCode: input.roleCode },
+          ipAddress: meta.ipAddress,
+        }),
+      ]);
+    }
   } catch (error) {
     if (isConstraintError(error)) {
       throw new AppError(409, 'EMAIL_TAKEN', 'This email address is already registered.');
@@ -1085,12 +1292,17 @@ export async function createCourier(
   const now = new Date().toISOString();
 
   try {
-    await db.batch([
+    const [courierInsert] = await db.batch([
       {
         sql: `INSERT INTO couriers (
           id, tenant_id, branch_id, code, full_name, phone, national_id,
           vehicle_type, vehicle_plate, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM branches
+          WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL AND status != 'archived'
+        )`,
         params: [
           id,
           auth.tenantId,
@@ -1103,21 +1315,29 @@ export async function createCourier(
           input.vehiclePlate || null,
           now,
           now,
+          input.branchId,
+          auth.tenantId,
         ],
       },
-      buildAuditStatement({
-        tenantId: auth.tenantId,
-        actorType: 'tenant',
-        actorId: auth.userId,
-        actorEmail: auth.email,
-        action: 'courier.created',
-        resourceType: 'courier',
-        resourceId: id,
-        outcome: 'success',
-        metadata: { code: input.code, branchId: input.branchId },
-        ipAddress: meta.ipAddress,
-      }),
+      buildConditionalAuditStatement(
+        {
+          tenantId: auth.tenantId,
+          actorType: 'tenant',
+          actorId: auth.userId,
+          actorEmail: auth.email,
+          action: 'courier.created',
+          resourceType: 'courier',
+          resourceId: id,
+          outcome: 'success',
+          metadata: { code: input.code, branchId: input.branchId },
+          ipAddress: meta.ipAddress,
+        },
+        `changes() > 0`,
+      ),
     ]);
+    if ((courierInsert?.changes ?? 0) === 0) {
+      throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+    }
   } catch (error) {
     if (isConstraintError(error)) {
       throw new AppError(
