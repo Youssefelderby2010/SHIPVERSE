@@ -27,6 +27,24 @@ function parseMetaJson(raw: string | null): Record<string, unknown> | null {
   }
 }
 
+/**
+ * Resolves the mandatory branch scope for branch_manager accounts from the
+ * server-verified auth session (never from client input). Fails closed if missing.
+ */
+function getScopedBranchId(auth: TenantAuthContext): string | null {
+  if (auth.role !== 'branch_manager') {
+    return null;
+  }
+  if (!auth.branchId) {
+    throw new AppError(
+      403,
+      'BRANCH_SCOPE_REQUIRED',
+      'Branch manager account must be assigned to a branch.',
+    );
+  }
+  return auth.branchId;
+}
+
 async function assertBranchBelongsToTenant(
   db: DatabaseAdapter,
   tenantId: string,
@@ -69,8 +87,9 @@ export async function getTenantOverview(
 ): Promise<TenantOverview> {
   assertPermission(auth, 'tenant.profile.read');
 
-  // tenantId is strictly sourced from the authenticated server session.
+  // tenantId (and branchId for branch_manager) are strictly sourced from the verified session.
   const tenantId = auth.tenantId;
+  const scopedBranchId = getScopedBranchId(auth);
 
   const [tenant, sub, branches, users, couriers, audits] = await Promise.all([
     db.first<{
@@ -102,21 +121,39 @@ export async function getTenantOverview(
        FROM tenant_subscriptions WHERE tenant_id = ?`,
       [tenantId],
     ),
-    db.first<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM branches WHERE tenant_id = ? AND deleted_at IS NULL`,
-      [tenantId],
-    ),
-    db.first<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND deleted_at IS NULL`,
-      [tenantId],
-    ),
-    db.first<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND deleted_at IS NULL`,
-      [tenantId],
-    ),
-    db.first<{ count: number }>(`SELECT COUNT(*) AS count FROM audit_logs WHERE tenant_id = ?`, [
-      tenantId,
-    ]),
+    scopedBranchId
+      ? db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM branches WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL`,
+          [tenantId, scopedBranchId],
+        )
+      : db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM branches WHERE tenant_id = ? AND deleted_at IS NULL`,
+          [tenantId],
+        ),
+    scopedBranchId
+      ? db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
+          [tenantId, scopedBranchId],
+        )
+      : db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND deleted_at IS NULL`,
+          [tenantId],
+        ),
+    scopedBranchId
+      ? db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
+          [tenantId, scopedBranchId],
+        )
+      : db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND deleted_at IS NULL`,
+          [tenantId],
+        ),
+    scopedBranchId
+      ? Promise.resolve({ count: 0 })
+      : db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM audit_logs WHERE tenant_id = ?`,
+          [tenantId],
+        ),
   ]);
 
   if (!tenant) {
@@ -211,6 +248,12 @@ export async function listBranches(
   auth: TenantAuthContext,
 ): Promise<BranchDTO[]> {
   assertPermission(auth, 'branches.read');
+  const scopedBranchId = getScopedBranchId(auth);
+
+  const whereSql = scopedBranchId
+    ? `WHERE b.tenant_id = ? AND b.id = ? AND b.deleted_at IS NULL`
+    : `WHERE b.tenant_id = ? AND b.deleted_at IS NULL`;
+  const params = scopedBranchId ? [auth.tenantId, scopedBranchId] : [auth.tenantId];
 
   const rows = await db.all<{
     id: string;
@@ -231,9 +274,9 @@ export async function listBranches(
        b.is_headquarters, b.status, b.created_at, b.updated_at,
        (SELECT COUNT(*) FROM couriers c WHERE c.tenant_id = b.tenant_id AND c.branch_id = b.id AND c.deleted_at IS NULL) AS courier_count
      FROM branches b
-     WHERE b.tenant_id = ? AND b.deleted_at IS NULL
+     ${whereSql}
      ORDER BY b.is_headquarters DESC, b.created_at DESC`,
-    [auth.tenantId],
+    params,
   );
 
   return rows.map((row) => ({
@@ -267,6 +310,9 @@ export async function createBranch(
   meta: RequestMeta,
 ): Promise<{ id: string }> {
   assertPermission(auth, 'branches.write');
+  if (getScopedBranchId(auth) !== null) {
+    throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Branch managers cannot create branches.');
+  }
 
   const limits = await getTenantSubscriptionLimits(db, auth.tenantId);
   if (limits) {
@@ -345,6 +391,22 @@ export async function updateBranch(
   meta: RequestMeta,
 ): Promise<void> {
   assertPermission(auth, 'branches.write');
+  const scopedBranchId = getScopedBranchId(auth);
+  if (scopedBranchId !== null && branchId !== scopedBranchId) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.update',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'branch_scope_violation' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'You can only manage your assigned branch.');
+  }
   await assertBranchBelongsToTenant(db, auth.tenantId, branchId);
 
   const now = new Date().toISOString();
@@ -388,13 +450,105 @@ export async function archiveBranch(
   meta: RequestMeta,
 ): Promise<void> {
   assertPermission(auth, 'branches.write');
-  await assertBranchBelongsToTenant(db, auth.tenantId, branchId);
+  const scopedBranchId = getScopedBranchId(auth);
+
+  const branch = await db.first<{ id: string; is_headquarters: number }>(
+    `SELECT id, is_headquarters FROM branches WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+    [branchId, auth.tenantId],
+  );
+  if (!branch) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archive',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'not_in_tenant' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(404, 'BRANCH_NOT_FOUND', 'Branch not found in your company.');
+  }
+
+  if (scopedBranchId !== null && branch.id !== scopedBranchId) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archive',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'branch_scope_violation' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'You can only manage your assigned branch.');
+  }
+
+  if (branch.is_headquarters === 1) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archive',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'headquarters_protected' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(
+      409,
+      'CANNOT_ARCHIVE_HEADQUARTERS',
+      'Cannot archive the headquarters branch.',
+    );
+  }
+
+  const activeUsers = await db.first<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM users WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
+    [auth.tenantId, branchId],
+  );
+  if (Number(activeUsers?.count ?? 0) > 0) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archive',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'branch_has_users' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(
+      409,
+      'BRANCH_HAS_USERS',
+      'Cannot archive a branch that still has active users assigned.',
+    );
+  }
 
   const activeCouriers = await db.first<{ count: number }>(
     `SELECT COUNT(*) AS count FROM couriers WHERE tenant_id = ? AND branch_id = ? AND deleted_at IS NULL`,
     [auth.tenantId, branchId],
   );
   if (Number(activeCouriers?.count ?? 0) > 0) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'branch.archive',
+      resourceType: 'branch',
+      resourceId: branchId,
+      outcome: 'denied',
+      metadata: { reason: 'branch_has_couriers' },
+      ipAddress: meta.ipAddress,
+    });
     throw new AppError(
       409,
       'BRANCH_HAS_COURIERS',
@@ -469,6 +623,12 @@ export async function listTenantUsers(
   auth: TenantAuthContext,
 ): Promise<TenantUserDTO[]> {
   assertPermission(auth, 'users.read');
+  const scopedBranchId = getScopedBranchId(auth);
+
+  const whereSql = scopedBranchId
+    ? `WHERE u.tenant_id = ? AND u.branch_id = ? AND u.deleted_at IS NULL`
+    : `WHERE u.tenant_id = ? AND u.deleted_at IS NULL`;
+  const params = scopedBranchId ? [auth.tenantId, scopedBranchId] : [auth.tenantId];
 
   const users = await db.all<{
     id: string;
@@ -487,9 +647,9 @@ export async function listTenantUsers(
        u.phone, u.status, u.last_login_at, u.created_at, u.updated_at
      FROM users u
      LEFT JOIN branches b ON b.id = u.branch_id AND b.tenant_id = u.tenant_id
-     WHERE u.tenant_id = ? AND u.deleted_at IS NULL
+     ${whereSql}
      ORDER BY u.created_at DESC`,
-    [auth.tenantId],
+    params,
   );
 
   const roleAssignments = await db.all<{ user_id: string; code: string }>(
@@ -536,6 +696,30 @@ export async function createTenantUser(
   meta: RequestMeta,
 ): Promise<{ id: string }> {
   assertPermission(auth, 'users.write');
+  const scopedBranchId = getScopedBranchId(auth);
+
+  if (scopedBranchId !== null && input.branchId !== scopedBranchId) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'user.create',
+      resourceType: 'user',
+      outcome: 'denied',
+      metadata: { reason: 'branch_scope_violation' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'You can only add users to your own branch.');
+  }
+
+  if (input.roleCode === 'branch_manager' && !input.branchId) {
+    throw new AppError(
+      400,
+      'BRANCH_REQUIRED_FOR_MANAGER',
+      'A branch must be assigned when creating a branch manager.',
+    );
+  }
 
   const limits = await getTenantSubscriptionLimits(db, auth.tenantId);
   if (limits) {
@@ -625,21 +809,60 @@ export async function updateTenantUser(
   meta: RequestMeta,
 ): Promise<void> {
   assertPermission(auth, 'users.write');
+  const scopedBranchId = getScopedBranchId(auth);
 
-  const existing = await db.first<{ id: string }>(
-    `SELECT id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+  const existing = await db.first<{ id: string; branch_id: string | null }>(
+    `SELECT id, branch_id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
     [targetUserId, auth.tenantId],
   );
-  if (!existing) {
+  if (!existing || (scopedBranchId !== null && existing.branch_id !== scopedBranchId)) {
     throw new AppError(404, 'USER_NOT_FOUND', 'User not found in your company.');
+  }
+
+  const effectiveBranchId = input.branchId === undefined ? existing.branch_id : input.branchId;
+
+  if (scopedBranchId !== null && effectiveBranchId !== scopedBranchId) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'user.update',
+      resourceType: 'user',
+      resourceId: targetUserId,
+      outcome: 'denied',
+      metadata: { reason: 'branch_scope_violation' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'You cannot move users to a different branch.');
   }
 
   if (targetUserId === auth.userId && input.status === 'suspended') {
     throw new AppError(400, 'SELF_SUSPEND_FORBIDDEN', 'You cannot suspend your own account.');
   }
 
-  if (input.branchId) {
-    await assertBranchBelongsToTenant(db, auth.tenantId, input.branchId);
+  let effectiveRoleCode = input.roleCode;
+  if (!effectiveRoleCode) {
+    const existingRole = await db.first<{ code: string }>(
+      `SELECT r.code
+       FROM user_roles ur
+       INNER JOIN roles r ON r.id = ur.role_id
+       WHERE ur.tenant_id = ? AND ur.user_id = ? AND r.scope = 'tenant'
+       LIMIT 1`,
+      [auth.tenantId, targetUserId],
+    );
+    effectiveRoleCode = existingRole?.code as TenantRoleCode | undefined;
+  }
+  if (effectiveRoleCode === 'branch_manager' && !effectiveBranchId) {
+    throw new AppError(
+      400,
+      'BRANCH_REQUIRED_FOR_MANAGER',
+      'A branch must be assigned to a branch manager account.',
+    );
+  }
+
+  if (effectiveBranchId) {
+    await assertBranchBelongsToTenant(db, auth.tenantId, effectiveBranchId);
   }
 
   const now = new Date().toISOString();
@@ -652,7 +875,7 @@ export async function updateTenantUser(
       params: [
         input.fullName,
         input.phone ?? null,
-        input.branchId ?? null,
+        effectiveBranchId,
         input.status ?? null,
         now,
         targetUserId,
@@ -715,16 +938,17 @@ export async function archiveTenantUser(
   meta: RequestMeta,
 ): Promise<void> {
   assertPermission(auth, 'users.write');
+  const scopedBranchId = getScopedBranchId(auth);
 
   if (targetUserId === auth.userId) {
     throw new AppError(400, 'SELF_ARCHIVE_FORBIDDEN', 'You cannot archive your own account.');
   }
 
-  const existing = await db.first<{ id: string }>(
-    `SELECT id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+  const existing = await db.first<{ id: string; branch_id: string | null }>(
+    `SELECT id, branch_id FROM users WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
     [targetUserId, auth.tenantId],
   );
-  if (!existing) {
+  if (!existing || (scopedBranchId !== null && existing.branch_id !== scopedBranchId)) {
     throw new AppError(404, 'USER_NOT_FOUND', 'User not found in your company.');
   }
 
@@ -759,6 +983,12 @@ export async function listCouriers(
   auth: TenantAuthContext,
 ): Promise<CourierDTO[]> {
   assertPermission(auth, 'couriers.read');
+  const scopedBranchId = getScopedBranchId(auth);
+
+  const whereSql = scopedBranchId
+    ? `WHERE c.tenant_id = ? AND c.branch_id = ? AND c.deleted_at IS NULL`
+    : `WHERE c.tenant_id = ? AND c.deleted_at IS NULL`;
+  const params = scopedBranchId ? [auth.tenantId, scopedBranchId] : [auth.tenantId];
 
   const rows = await db.all<{
     id: string;
@@ -780,9 +1010,9 @@ export async function listCouriers(
        c.created_at, c.updated_at
      FROM couriers c
      INNER JOIN branches b ON b.id = c.branch_id AND b.tenant_id = c.tenant_id
-     WHERE c.tenant_id = ? AND c.deleted_at IS NULL
+     ${whereSql}
      ORDER BY c.created_at DESC`,
-    [auth.tenantId],
+    params,
   );
 
   return rows.map((row) => ({
@@ -816,6 +1046,26 @@ export async function createCourier(
   meta: RequestMeta,
 ): Promise<{ id: string }> {
   assertPermission(auth, 'couriers.write');
+  const scopedBranchId = getScopedBranchId(auth);
+
+  if (scopedBranchId !== null && input.branchId !== scopedBranchId) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'courier.create',
+      resourceType: 'courier',
+      outcome: 'denied',
+      metadata: { reason: 'branch_scope_violation' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(
+      403,
+      'BRANCH_ACCESS_DENIED',
+      'You can only add couriers to your assigned branch.',
+    );
+  }
 
   const limits = await getTenantSubscriptionLimits(db, auth.tenantId);
   if (limits) {
@@ -898,13 +1148,46 @@ export async function updateCourier(
   meta: RequestMeta,
 ): Promise<void> {
   assertPermission(auth, 'couriers.write');
+  const scopedBranchId = getScopedBranchId(auth);
 
-  const existing = await db.first<{ id: string }>(
-    `SELECT id FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+  const existing = await db.first<{ id: string; branch_id: string }>(
+    `SELECT id, branch_id FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
     [courierId, auth.tenantId],
   );
-  if (!existing) {
+  if (!existing || (scopedBranchId !== null && existing.branch_id !== scopedBranchId)) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'courier.update',
+      resourceType: 'courier',
+      resourceId: courierId,
+      outcome: 'denied',
+      metadata: { reason: !existing ? 'not_in_tenant' : 'courier_outside_branch' },
+      ipAddress: meta.ipAddress,
+    });
     throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your company.');
+  }
+
+  if (scopedBranchId !== null && input.branchId !== scopedBranchId) {
+    await writeAuditLog(db, {
+      tenantId: auth.tenantId,
+      actorType: 'tenant',
+      actorId: auth.userId,
+      actorEmail: auth.email,
+      action: 'courier.update',
+      resourceType: 'courier',
+      resourceId: courierId,
+      outcome: 'denied',
+      metadata: { reason: 'branch_scope_violation' },
+      ipAddress: meta.ipAddress,
+    });
+    throw new AppError(
+      403,
+      'BRANCH_ACCESS_DENIED',
+      'You cannot move couriers to a different branch.',
+    );
   }
 
   await assertBranchBelongsToTenant(db, auth.tenantId, input.branchId);
@@ -951,12 +1234,13 @@ export async function archiveCourier(
   meta: RequestMeta,
 ): Promise<void> {
   assertPermission(auth, 'couriers.write');
+  const scopedBranchId = getScopedBranchId(auth);
 
-  const existing = await db.first<{ id: string }>(
-    `SELECT id FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
+  const existing = await db.first<{ id: string; branch_id: string }>(
+    `SELECT id, branch_id FROM couriers WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`,
     [courierId, auth.tenantId],
   );
-  if (!existing) {
+  if (!existing || (scopedBranchId !== null && existing.branch_id !== scopedBranchId)) {
     await writeAuditLog(db, {
       tenantId: auth.tenantId,
       actorType: 'tenant',
@@ -966,7 +1250,7 @@ export async function archiveCourier(
       resourceType: 'courier',
       resourceId: courierId,
       outcome: 'denied',
-      metadata: { reason: 'not_in_tenant' },
+      metadata: { reason: !existing ? 'not_in_tenant' : 'courier_outside_branch' },
       ipAddress: meta.ipAddress,
     });
     throw new AppError(404, 'COURIER_NOT_FOUND', 'Courier not found in your company.');

@@ -216,4 +216,510 @@ describe('Tenant Isolation & Authorization Enforcement', () => {
       db.close?.();
     }
   });
+
+  it('enforces branch_id isolation for branch_manager while preserving company_admin and operations_staff boundaries (A.1)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    const env = { SHIPVERSE_OWNER_PASSCODE: 'OwnerSecret#2026!', SHIPVERSE_ENV: 'test' };
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+
+      const ownerRes = await handleApiRequest(
+        api('/api/setup/owner', undefined, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        db,
+        env,
+      );
+      const { token: ownerToken } = (await ownerRes.json()) as { token: string };
+
+      const createA = await handleApiRequest(
+        api('/api/platform/tenants', ownerToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: 'شركة ألف',
+            slug: 'alpha-branches',
+            email: 'alpha@co.test',
+            phone: '0501111111',
+            hqCity: 'Riyadh',
+            adminName: 'Admin A',
+            adminEmail: 'admin.a@co.test',
+            adminPassword: 'AlphaPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      const tenantA = (await createA.json()) as { tenantId: string; branchId: string };
+
+      const createB = await handleApiRequest(
+        api('/api/platform/tenants', ownerToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: 'شركة باء',
+            slug: 'beta-branches',
+            email: 'beta@co.test',
+            phone: '0502222222',
+            hqCity: 'Dammam',
+            adminName: 'Admin B',
+            adminEmail: 'admin.b@co.test',
+            adminPassword: 'BetaPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      const tenantB = (await createB.json()) as { tenantId: string; branchId: string };
+
+      const adminALogin = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin.a@co.test', password: 'AlphaPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      const { token: adminAToken } = (await adminALogin.json()) as { token: string };
+
+      // Create branch 2 inside Tenant A
+      const branch2Res = await handleApiRequest(
+        api('/api/tenant/branches', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'JED', nameAr: 'فرع جدة', city: 'Jeddah' }),
+        }),
+        db,
+        env,
+      );
+      expect(branch2Res.status).toBe(201);
+      const { id: branch2Id } = (await branch2Res.json()) as { id: string };
+
+      // Creating a branch_manager without branchId must be rejected
+      const badManager = await handleApiRequest(
+        api('/api/tenant/users', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'No Branch Manager',
+            email: 'nobrn@co.test',
+            password: 'ManagerPassword!2026',
+            branchId: null,
+            roleCode: 'branch_manager',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(badManager.status).toBe(400);
+
+      // Create branch_manager assigned to HQ (tenantA.branchId)
+      const mgrRes = await handleApiRequest(
+        api('/api/tenant/users', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'HQ Manager',
+            email: 'mgr.hq@co.test',
+            password: 'ManagerPassword!2026',
+            branchId: tenantA.branchId,
+            roleCode: 'branch_manager',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(mgrRes.status).toBe(201);
+      const { id: mgrUserId } = (await mgrRes.json()) as { id: string };
+
+      // Create a user in branch 2
+      const otherUserRes = await handleApiRequest(
+        api('/api/tenant/users', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Jeddah Staff',
+            email: 'jed.staff@co.test',
+            password: 'StaffPassword!2026',
+            branchId: branch2Id,
+            roleCode: 'operations_staff',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(otherUserRes.status).toBe(201);
+      const { id: branch2UserId } = (await otherUserRes.json()) as { id: string };
+
+      // Create courier in HQ and courier in branch 2
+      const courierHqRes = await handleApiRequest(
+        api('/api/tenant/couriers', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            branchId: tenantA.branchId,
+            code: 'HQ01',
+            fullName: 'HQ Courier',
+            phone: '0551110001',
+            vehicleType: 'car',
+          }),
+        }),
+        db,
+        env,
+      );
+      const { id: courierHqId } = (await courierHqRes.json()) as { id: string };
+
+      const courierB2Res = await handleApiRequest(
+        api('/api/tenant/couriers', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            branchId: branch2Id,
+            code: 'JD01',
+            fullName: 'Jeddah Courier',
+            phone: '0551110002',
+            vehicleType: 'van',
+          }),
+        }),
+        db,
+        env,
+      );
+      const { id: courierB2Id } = (await courierB2Res.json()) as { id: string };
+
+      // Log in as branch_manager and verify branchId is populated in session info
+      const mgrLogin = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'mgr.hq@co.test', password: 'ManagerPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(mgrLogin.status).toBe(200);
+      const mgrLoginBody = (await mgrLogin.json()) as {
+        token: string;
+        user: { branchId: string };
+      };
+      const mgrToken = mgrLoginBody.token;
+      expect(mgrLoginBody.user.branchId).toBe(tenantA.branchId);
+
+      // 1. Sees own branch only (even with spoofed query param branchId)
+      const mgrBranches = await handleApiRequest(
+        api(`/api/tenant/branches?branchId=${branch2Id}`, mgrToken),
+        db,
+        env,
+      );
+      const mgrBranchIds = ((await mgrBranches.json()) as { branches: Array<{ id: string }> })
+        .branches;
+      expect(mgrBranchIds.map((b) => b.id)).toEqual([tenantA.branchId]);
+
+      // 2. Sees own branch users only
+      const mgrUsers = await handleApiRequest(api('/api/tenant/users', mgrToken), db, env);
+      const mgrUserIds = ((await mgrUsers.json()) as { users: Array<{ id: string }> }).users.map(
+        (u) => u.id,
+      );
+      expect(mgrUserIds).toContain(mgrUserId);
+      expect(mgrUserIds).not.toContain(branch2UserId);
+
+      // 3. Sees own branch couriers only
+      const mgrCouriers = await handleApiRequest(api('/api/tenant/couriers', mgrToken), db, env);
+      const mgrCourierIds = (
+        (await mgrCouriers.json()) as { couriers: Array<{ id: string }> }
+      ).couriers.map((c) => c.id);
+      expect(mgrCourierIds).toEqual([courierHqId]);
+
+      // 4. Cannot create courier in another branch
+      const badCreateCourier = await handleApiRequest(
+        api('/api/tenant/couriers', mgrToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            branchId: branch2Id,
+            code: 'JD99',
+            fullName: 'Unauthorized Courier',
+            phone: '0559990001',
+            vehicleType: 'car',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(badCreateCourier.status).toBe(403);
+
+      // 5. Cannot update courier in another branch
+      const badUpdateCourier = await handleApiRequest(
+        api(`/api/tenant/couriers/${courierB2Id}`, mgrToken, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            branchId: tenantA.branchId,
+            fullName: 'Hacked',
+            phone: '0559990002',
+            vehicleType: 'van',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(badUpdateCourier.status).toBe(404);
+
+      // 6. Cannot archive courier in another branch
+      const badArchiveCourier = await handleApiRequest(
+        api(`/api/tenant/couriers/${courierB2Id}`, mgrToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(badArchiveCourier.status).toBe(404);
+
+      // 7. Cannot move own courier to another branch
+      const badMoveCourier = await handleApiRequest(
+        api(`/api/tenant/couriers/${courierHqId}`, mgrToken, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            branchId: branch2Id,
+            fullName: 'HQ Courier',
+            phone: '0551110001',
+            vehicleType: 'car',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(badMoveCourier.status).toBe(403);
+
+      // 8. Cannot move self to another branch (blocked by RBAC + branch scope)
+      const selfMove = await handleApiRequest(
+        api(`/api/tenant/users/${mgrUserId}`, mgrToken, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            fullName: 'HQ Manager',
+            branchId: branch2Id,
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(selfMove.status).toBe(403);
+
+      // 9. Company admin keeps full company-wide access
+      const adminBranches = await handleApiRequest(
+        api('/api/tenant/branches', adminAToken),
+        db,
+        env,
+      );
+      expect(((await adminBranches.json()) as { branches: unknown[] }).branches.length).toBe(2);
+      const adminCouriers = await handleApiRequest(
+        api('/api/tenant/couriers', adminAToken),
+        db,
+        env,
+      );
+      expect(((await adminCouriers.json()) as { couriers: unknown[] }).couriers.length).toBe(2);
+
+      // 10. Cannot access another company's branch via branch_manager
+      const crossTenantCreate = await handleApiRequest(
+        api('/api/tenant/couriers', mgrToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            branchId: tenantB.branchId,
+            code: 'XT01',
+            fullName: 'Cross Tenant',
+            phone: '0558880001',
+            vehicleType: 'car',
+          }),
+        }),
+        db,
+        env,
+      );
+      expect(crossTenantCreate.status).toBe(403);
+
+      // 11. Spoofed request headers/body cannot override branch scope; null branch_id fails closed
+      await db.run(`UPDATE users SET branch_id = NULL WHERE id = ?`, [mgrUserId]);
+      const nullScopeRes = await handleApiRequest(
+        api('/api/tenant/couriers', mgrToken, { headers: { 'x-branch-id': branch2Id } }),
+        db,
+        env,
+      );
+      expect(nullScopeRes.status).toBe(403);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('prevents archiving HQ, branches with active users, branches with active couriers, or cross-tenant branches (A.9)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    const env = { SHIPVERSE_OWNER_PASSCODE: 'OwnerSecret#2026!', SHIPVERSE_ENV: 'test' };
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+
+      const ownerRes = await handleApiRequest(
+        api('/api/setup/owner', undefined, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        db,
+        env,
+      );
+      const { token: ownerToken } = (await ownerRes.json()) as { token: string };
+
+      const createA = await handleApiRequest(
+        api('/api/platform/tenants', ownerToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: 'شركة ألف',
+            slug: 'archive-alpha',
+            email: 'alpha@arch.test',
+            phone: '0501111111',
+            hqCity: 'Riyadh',
+            adminName: 'Admin A',
+            adminEmail: 'admin.a@arch.test',
+            adminPassword: 'AlphaPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      const tenantA = (await createA.json()) as { tenantId: string; branchId: string };
+
+      const createB = await handleApiRequest(
+        api('/api/platform/tenants', ownerToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            nameAr: 'شركة باء',
+            slug: 'archive-beta',
+            email: 'beta@arch.test',
+            phone: '0502222222',
+            hqCity: 'Jeddah',
+            adminName: 'Admin B',
+            adminEmail: 'admin.b@arch.test',
+            adminPassword: 'BetaPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+      const tenantB = (await createB.json()) as { tenantId: string; branchId: string };
+
+      const adminALogin = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin.a@arch.test', password: 'AlphaPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      const { token: adminAToken } = (await adminALogin.json()) as { token: string };
+
+      // 1. Cannot archive HQ branch
+      const archiveHq = await handleApiRequest(
+        api(`/api/tenant/branches/${tenantA.branchId}`, adminAToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveHq.status).toBe(409);
+      expect(((await archiveHq.json()) as { error: string }).error).toBe(
+        'CANNOT_ARCHIVE_HEADQUARTERS',
+      );
+
+      // Create non-HQ branch with an active user
+      const brUserRes = await handleApiRequest(
+        api('/api/tenant/branches', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'BRU', nameAr: 'فرع مستخدم', city: 'Khobar' }),
+        }),
+        db,
+        env,
+      );
+      const { id: brUserId } = (await brUserRes.json()) as { id: string };
+
+      await handleApiRequest(
+        api('/api/tenant/users', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Active Branch User',
+            email: 'active.u@arch.test',
+            password: 'StaffPassword!2026',
+            branchId: brUserId,
+            roleCode: 'operations_staff',
+          }),
+        }),
+        db,
+        env,
+      );
+
+      // 2. Cannot archive branch with active user
+      const archiveWithUser = await handleApiRequest(
+        api(`/api/tenant/branches/${brUserId}`, adminAToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveWithUser.status).toBe(409);
+      expect(((await archiveWithUser.json()) as { error: string }).error).toBe('BRANCH_HAS_USERS');
+
+      // Create non-HQ branch with an active courier
+      const brCurRes = await handleApiRequest(
+        api('/api/tenant/branches', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'BRC', nameAr: 'فرع مندوب', city: 'Abha' }),
+        }),
+        db,
+        env,
+      );
+      const { id: brCurId } = (await brCurRes.json()) as { id: string };
+
+      await handleApiRequest(
+        api('/api/tenant/couriers', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({
+            branchId: brCurId,
+            code: 'CR01',
+            fullName: 'Active Courier',
+            phone: '0552223334',
+            vehicleType: 'car',
+          }),
+        }),
+        db,
+        env,
+      );
+
+      // 3. Cannot archive branch with active courier
+      const archiveWithCourier = await handleApiRequest(
+        api(`/api/tenant/branches/${brCurId}`, adminAToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveWithCourier.status).toBe(409);
+      expect(((await archiveWithCourier.json()) as { error: string }).error).toBe(
+        'BRANCH_HAS_COURIERS',
+      );
+
+      // 4. Can archive clean non-HQ branch with no active users or couriers
+      const cleanBrRes = await handleApiRequest(
+        api('/api/tenant/branches', adminAToken, {
+          method: 'POST',
+          body: JSON.stringify({ code: 'CLN', nameAr: 'فرع نظيف', city: 'Tabuk' }),
+        }),
+        db,
+        env,
+      );
+      const { id: cleanBrId } = (await cleanBrRes.json()) as { id: string };
+
+      const archiveClean = await handleApiRequest(
+        api(`/api/tenant/branches/${cleanBrId}`, adminAToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveClean.status).toBe(200);
+
+      // 5. Cannot archive another tenant's branch
+      const archiveCross = await handleApiRequest(
+        api(`/api/tenant/branches/${tenantB.branchId}`, adminAToken, { method: 'DELETE' }),
+        db,
+        env,
+      );
+      expect(archiveCross.status).toBe(404);
+    } finally {
+      db.close?.();
+    }
+  });
 });

@@ -10,11 +10,27 @@ export const passwordSchema = z
   .min(10, 'Password must be at least 10 characters')
   .max(128, 'Password is too long');
 
+export const MIN_OWNER_PASSCODE_LENGTH = 16;
+
 export const ownerSetupSchema = z.object({
   fullName: z.string().trim().min(2).max(120),
   email: emailSchema,
   password: passwordSchema,
-  passcode: z.string().max(256).optional(),
+  passcode: z
+    .string()
+    .trim()
+    .transform((val) => (val === '' ? undefined : val))
+    .pipe(
+      z
+        .string()
+        .min(
+          MIN_OWNER_PASSCODE_LENGTH,
+          `Owner setup passcode must be at least ${MIN_OWNER_PASSCODE_LENGTH} characters`,
+        )
+        .max(256)
+        .optional(),
+    )
+    .optional(),
 });
 
 export const loginSchema = z.object({

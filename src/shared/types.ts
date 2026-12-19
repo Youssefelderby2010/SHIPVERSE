@@ -26,6 +26,7 @@ export interface SessionUserInfo {
   role: string;
   isPrimaryOwner?: boolean;
   tenantId: string | null;
+  branchId?: string | null;
   tenantNameAr?: string | null;
   tenantNameEn?: string | null;
   tenantSlug?: string | null;

@@ -4,6 +4,10 @@ import { handleApiRequest } from '../src/server/app.ts';
 import { applyMigrationsToSqlite, createSqliteAdapter } from '../src/server/db/sqlite.ts';
 import { hashPassword, hashToken, verifyPassword } from '../src/server/security/crypto.ts';
 import { sanitizeAuditMetadata } from '../src/server/services/audit.ts';
+import {
+  bootstrapPrimaryOwner,
+  LOGIN_IP_RATE_LIMIT_MAX_FAILURES,
+} from '../src/server/services/auth.ts';
 
 function req(urlPath: string, init: RequestInit = {}) {
   return new Request(`http://localhost:3000${urlPath}`, {
@@ -64,7 +68,7 @@ describe('Authentication, scrypt & Owner Bootstrap Security', () => {
             fullName: 'Owner',
             email: 'owner@shipverse.test',
             password: 'OwnerPassword!2026',
-            passcode: 'wrong-code',
+            passcode: 'wrong-code-123456',
           }),
         }),
         db,
@@ -693,6 +697,247 @@ describe('Authentication, scrypt & Owner Bootstrap Security', () => {
         env,
       );
       expect(companyRelogin.status).toBe(200);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('enforces MIN_OWNER_PASSCODE_LENGTH (16) in both schema and bootstrapPrimaryOwner service (A.7)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const passcode15 = '123456789012345'; // 15 chars
+      const passcode16 = '1234567890123456'; // 16 chars
+
+      // HTTP validation rejects 15-char passcode
+      const httpShort = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: passcode15,
+          }),
+        }),
+        db,
+        { SHIPVERSE_OWNER_PASSCODE: passcode16, SHIPVERSE_ENV: 'test' },
+      );
+      expect(httpShort.status).toBe(400);
+
+      // Direct service call rejects short configured env passcode (< 16)
+      await expect(
+        bootstrapPrimaryOwner(
+          db,
+          { SHIPVERSE_OWNER_PASSCODE: passcode15, SHIPVERSE_ENV: 'test' },
+          {
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: passcode15,
+          },
+          { ipAddress: '198.51.100.1', userAgent: 'vitest' },
+        ),
+      ).rejects.toMatchObject({ status: 403, code: 'SETUP_PASSCODE_TOO_SHORT' });
+
+      // Direct service call rejects short provided passcode even when env passcode is valid
+      await expect(
+        bootstrapPrimaryOwner(
+          db,
+          { SHIPVERSE_OWNER_PASSCODE: passcode16, SHIPVERSE_ENV: 'test' },
+          {
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: passcode15,
+          },
+          { ipAddress: '198.51.100.2', userAgent: 'vitest' },
+        ),
+      ).rejects.toMatchObject({ status: 403, code: 'INVALID_PASSCODE' });
+
+      // Exact 16-char passcode succeeds
+      const okSetup = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: passcode16,
+          }),
+        }),
+        db,
+        { SHIPVERSE_OWNER_PASSCODE: passcode16, SHIPVERSE_ENV: 'test' },
+      );
+      expect(okSetup.status).toBe(201);
+
+      // Audit logs and platform_users must never contain plaintext passcode
+      const audits = await db.all<{ metadata_json: string | null }>(
+        `SELECT metadata_json FROM audit_logs`,
+      );
+      for (const row of audits) {
+        expect(row.metadata_json ?? '').not.toContain(passcode15);
+        expect(row.metadata_json ?? '').not.toContain(passcode16);
+      }
+      const ownerRow = await db.first<{ password_hash: string }>(
+        `SELECT password_hash FROM platform_users WHERE email = ?`,
+        ['owner@shipverse.test'],
+      );
+      expect(ownerRow?.password_hash).not.toContain(passcode16);
+      expect(ownerRow?.password_hash.startsWith('scrypt$')).toBe(true);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('enforces per-IP rate limits on platform_login and tenant_login without trusting spoofed X-Forwarded-For (A.8)', async () => {
+    const db = createSqliteAdapter(':memory:');
+    try {
+      applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
+      const env = { SHIPVERSE_OWNER_PASSCODE: 'StrongPasscode#2026', SHIPVERSE_ENV: 'test' };
+
+      const ownerRes = await handleApiRequest(
+        req('/api/setup/owner', {
+          method: 'POST',
+          body: JSON.stringify({
+            fullName: 'Owner',
+            email: 'owner@shipverse.test',
+            password: 'OwnerPassword!2026',
+            passcode: env.SHIPVERSE_OWNER_PASSCODE,
+          }),
+        }),
+        db,
+        env,
+      );
+      const { token: ownerToken } = (await ownerRes.json()) as { token: string };
+
+      await handleApiRequest(
+        req('/api/platform/tenants', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerToken}` },
+          body: JSON.stringify({
+            nameAr: 'شركة اختبار',
+            slug: 'rate-limit-co',
+            email: 'info@rl.test',
+            phone: '0500000001',
+            hqCity: 'Riyadh',
+            adminName: 'Admin',
+            adminEmail: 'admin@rl.test',
+            adminPassword: 'AdminPassword!2026',
+          }),
+        }),
+        db,
+        env,
+      );
+
+      // Successful login must not count as a failure
+      const okPlatform = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '203.0.113.50' },
+          body: JSON.stringify({ email: 'owner@shipverse.test', password: 'OwnerPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(okPlatform.status).toBe(200);
+
+      // Spraying different emails from the same IP (with spoofed X-Forwarded-For) hits IP cap
+      for (let i = 0; i < LOGIN_IP_RATE_LIMIT_MAX_FAILURES; i++) {
+        const res = await handleApiRequest(
+          req('/api/auth/platform/login', {
+            method: 'POST',
+            headers: {
+              'cf-connecting-ip': '203.0.113.50',
+              'x-forwarded-for': `10.0.0.${i + 1}`,
+            },
+            body: JSON.stringify({ email: `spray${i}@shipverse.test`, password: 'wrong-password' }),
+          }),
+          db,
+          env,
+        );
+        expect(res.status).toBe(401);
+      }
+
+      // Even a valid owner account on the locked IP is rejected with 429
+      const platformIpBlocked = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '203.0.113.50', 'x-forwarded-for': '192.0.2.77' },
+          body: JSON.stringify({ email: 'owner@shipverse.test', password: 'OwnerPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(platformIpBlocked.status).toBe(429);
+
+      // Different IP is unaffected
+      const otherIpPlatform = await handleApiRequest(
+        req('/api/auth/platform/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '203.0.113.99' },
+          body: JSON.stringify({ email: 'owner@shipverse.test', password: 'OwnerPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(otherIpPlatform.status).toBe(200);
+
+      // Tenant login IP cap across multiple emails
+      for (let i = 0; i < LOGIN_IP_RATE_LIMIT_MAX_FAILURES; i++) {
+        const res = await handleApiRequest(
+          req('/api/auth/tenant/login', {
+            method: 'POST',
+            headers: {
+              'cf-connecting-ip': '198.51.100.40',
+              'x-forwarded-for': `172.16.0.${i + 1}`,
+            },
+            body: JSON.stringify({ email: `u${i}@rl.test`, password: 'wrong-password' }),
+          }),
+          db,
+          env,
+        );
+        expect(res.status).toBe(401);
+      }
+
+      const tenantIpBlocked = await handleApiRequest(
+        req('/api/auth/tenant/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '198.51.100.40', 'x-forwarded-for': '192.0.2.88' },
+          body: JSON.stringify({ email: 'admin@rl.test', password: 'AdminPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(tenantIpBlocked.status).toBe(429);
+
+      // Missing IP does NOT lock out valid logins (email bucket remains enforced)
+      const noIpLogin = await handleApiRequest(
+        req('/api/auth/tenant/login', {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin@rl.test', password: 'AdminPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(noIpLogin.status).toBe(200);
+
+      // Old attempts outside the 15-minute window do not affect current logins
+      const staleTime = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+      await db.run(`UPDATE auth_attempts SET created_at = ? WHERE ip_address = ?`, [
+        staleTime,
+        '198.51.100.40',
+      ]);
+      const afterWindow = await handleApiRequest(
+        req('/api/auth/tenant/login', {
+          method: 'POST',
+          headers: { 'cf-connecting-ip': '198.51.100.40' },
+          body: JSON.stringify({ email: 'admin@rl.test', password: 'AdminPassword!2026' }),
+        }),
+        db,
+        env,
+      );
+      expect(afterWindow.status).toBe(200);
     } finally {
       db.close?.();
     }

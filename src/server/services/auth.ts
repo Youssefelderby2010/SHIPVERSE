@@ -8,14 +8,16 @@ import {
   safeCompare,
   verifyPassword,
 } from '../security/crypto.ts';
+import { MIN_OWNER_PASSCODE_LENGTH } from '../security/validation.ts';
 import { buildAuditStatement, writeAuditLog } from './audit.ts';
 import type { BootstrapStatus, SessionUserInfo, TenantStatus } from '../../shared/types.ts';
 
+export { MIN_OWNER_PASSCODE_LENGTH };
 export const SESSION_TTL_HOURS = 12;
 export const SESSION_TTL_SECONDS = SESSION_TTL_HOURS * 3600;
-const RATE_LIMIT_WINDOW_MINUTES = 15;
-const RATE_LIMIT_MAX_FAILURES = 5;
-export const MIN_OWNER_PASSCODE_LENGTH = 16;
+export const RATE_LIMIT_WINDOW_MINUTES = 15;
+export const RATE_LIMIT_MAX_FAILURES = 5;
+export const LOGIN_IP_RATE_LIMIT_MAX_FAILURES = 10;
 const OWNER_RECOVERY_GLOBAL_BUCKET = 'global:primary_owner_recovery';
 
 export interface ServerEnv {
@@ -45,6 +47,7 @@ export interface TenantAuthContext {
   sessionId: string;
   userId: string;
   tenantId: string;
+  branchId: string | null;
   tenantNameAr: string;
   tenantNameEn: string | null;
   tenantSlug: string;
@@ -68,6 +71,7 @@ export function toSessionUserInfo(auth: AuthContext): SessionUserInfo {
       role: auth.role,
       isPrimaryOwner: auth.isPrimaryOwner,
       tenantId: null,
+      branchId: null,
       tenantNameAr: null,
       tenantNameEn: null,
       tenantSlug: null,
@@ -83,6 +87,7 @@ export function toSessionUserInfo(auth: AuthContext): SessionUserInfo {
     fullName: auth.fullName,
     role: auth.role,
     tenantId: auth.tenantId,
+    branchId: auth.branchId,
     tenantNameAr: auth.tenantNameAr,
     tenantNameEn: auth.tenantNameEn,
     tenantSlug: auth.tenantSlug,
@@ -116,6 +121,7 @@ async function checkRateLimit(
   db: DatabaseAdapter,
   identifier: string,
   attemptType: 'tenant_login' | 'platform_login' | 'owner_setup',
+  maxFailures = RATE_LIMIT_MAX_FAILURES,
 ): Promise<void> {
   const identifierHash = hashToken(`${attemptType}:${identifier.toLowerCase()}`);
   const windowStart = new Date(Date.now() - RATE_LIMIT_WINDOW_MINUTES * 60 * 1000).toISOString();
@@ -130,12 +136,25 @@ async function checkRateLimit(
     [identifierHash, attemptType, windowStart],
   );
 
-  if (Number(row?.count ?? 0) >= RATE_LIMIT_MAX_FAILURES) {
+  if (Number(row?.count ?? 0) >= maxFailures) {
     throw new AppError(
       429,
       'TOO_MANY_ATTEMPTS',
       'Too many failed attempts. Please wait 15 minutes before trying again.',
     );
+  }
+}
+
+async function checkLoginRateLimits(
+  db: DatabaseAdapter,
+  email: string,
+  ipAddress: string | null,
+  attemptType: 'tenant_login' | 'platform_login',
+): Promise<void> {
+  await checkRateLimit(db, email, attemptType, RATE_LIMIT_MAX_FAILURES);
+  const trustedIp = ipAddress?.trim() || null;
+  if (trustedIp) {
+    await checkRateLimit(db, `ip:${trustedIp}`, attemptType, LOGIN_IP_RATE_LIMIT_MAX_FAILURES);
   }
 }
 
@@ -158,6 +177,19 @@ async function recordAttempt(
       new Date().toISOString(),
     ],
   );
+}
+
+async function recordLoginFailure(
+  db: DatabaseAdapter,
+  email: string,
+  ipAddress: string | null,
+  attemptType: 'tenant_login' | 'platform_login',
+): Promise<void> {
+  const trustedIp = ipAddress?.trim() || null;
+  await recordAttempt(db, email, attemptType, false, trustedIp);
+  if (trustedIp) {
+    await recordAttempt(db, `ip:${trustedIp}`, attemptType, false, trustedIp);
+  }
 }
 
 async function loadPlatformPermissions(db: DatabaseAdapter, roleCode: string): Promise<string[]> {
@@ -243,7 +275,29 @@ export async function bootstrapPrimaryOwner(
 
   const configuredPasscode = getConfiguredPasscode(env);
   if (configuredPasscode) {
-    if (!input.passcode || !safeCompare(input.passcode, configuredPasscode)) {
+    if (configuredPasscode.length < MIN_OWNER_PASSCODE_LENGTH) {
+      await writeAuditLog(db, {
+        actorType: 'system',
+        actorEmail: input.email,
+        action: 'platform.owner.setup',
+        resourceType: 'platform_user',
+        outcome: 'denied',
+        metadata: { reason: 'passcode_too_short' },
+        ipAddress: meta.ipAddress,
+      });
+      throw new AppError(
+        403,
+        'SETUP_PASSCODE_TOO_SHORT',
+        `Owner setup requires SHIPVERSE_OWNER_PASSCODE to be at least ${MIN_OWNER_PASSCODE_LENGTH} characters.`,
+      );
+    }
+
+    const providedPasscode = input.passcode?.trim() ?? '';
+    if (
+      !providedPasscode ||
+      providedPasscode.length < MIN_OWNER_PASSCODE_LENGTH ||
+      !safeCompare(providedPasscode, configuredPasscode)
+    ) {
       await recordAttempt(db, rateId, 'owner_setup', false, meta.ipAddress);
       await writeAuditLog(db, {
         actorType: 'system',
@@ -471,7 +525,7 @@ export async function loginPlatformUser(
   input: { email: string; password: string },
   meta: RequestMeta,
 ): Promise<{ token: string; user: SessionUserInfo }> {
-  await checkRateLimit(db, input.email, 'platform_login');
+  await checkLoginRateLimits(db, input.email, meta.ipAddress, 'platform_login');
 
   const user = await db.first<{
     id: string;
@@ -490,7 +544,7 @@ export async function loginPlatformUser(
 
   const valid = user ? await verifyPassword(input.password, user.password_hash) : false;
   if (!user || !valid || user.status !== 'active') {
-    await recordAttempt(db, input.email, 'platform_login', false, meta.ipAddress);
+    await recordLoginFailure(db, input.email, meta.ipAddress, 'platform_login');
     await writeAuditLog(db, {
       actorType: 'platform',
       actorId: user?.id ?? null,
@@ -564,11 +618,12 @@ export async function loginTenantUser(
   input: { email: string; password: string },
   meta: RequestMeta,
 ): Promise<{ token: string; user: SessionUserInfo }> {
-  await checkRateLimit(db, input.email, 'tenant_login');
+  await checkLoginRateLimits(db, input.email, meta.ipAddress, 'tenant_login');
 
   const user = await db.first<{
     id: string;
     tenant_id: string;
+    branch_id: string | null;
     email: string;
     full_name: string;
     password_hash: string;
@@ -580,7 +635,7 @@ export async function loginTenantUser(
     tenant_deleted_at: string | null;
   }>(
     `SELECT
-       u.id, u.tenant_id, u.email, u.full_name, u.password_hash, u.status,
+       u.id, u.tenant_id, u.branch_id, u.email, u.full_name, u.password_hash, u.status,
        t.status AS tenant_status, t.name_ar AS tenant_name_ar,
        t.name_en AS tenant_name_en, t.slug AS tenant_slug,
        t.deleted_at AS tenant_deleted_at
@@ -592,7 +647,7 @@ export async function loginTenantUser(
 
   const valid = user ? await verifyPassword(input.password, user.password_hash) : false;
   if (!user || !valid) {
-    await recordAttempt(db, input.email, 'tenant_login', false, meta.ipAddress);
+    await recordLoginFailure(db, input.email, meta.ipAddress, 'tenant_login');
     await writeAuditLog(db, {
       tenantId: user?.tenant_id ?? null,
       actorType: 'tenant',
@@ -612,7 +667,7 @@ export async function loginTenantUser(
     user.tenant_deleted_at !== null ||
     user.tenant_status !== 'active'
   ) {
-    await recordAttempt(db, input.email, 'tenant_login', false, meta.ipAddress);
+    await recordLoginFailure(db, input.email, meta.ipAddress, 'tenant_login');
     await writeAuditLog(db, {
       tenantId: user.tenant_id,
       actorType: 'tenant',
@@ -684,6 +739,7 @@ export async function loginTenantUser(
       fullName: user.full_name,
       role: roleCode,
       tenantId: user.tenant_id,
+      branchId: user.branch_id,
       tenantNameAr: user.tenant_name_ar,
       tenantNameEn: user.tenant_name_en,
       tenantSlug: user.tenant_slug,
@@ -757,6 +813,7 @@ export async function resolveSession(
   const user = await db.first<{
     id: string;
     tenant_id: string;
+    branch_id: string | null;
     email: string;
     full_name: string;
     status: string;
@@ -767,7 +824,7 @@ export async function resolveSession(
     tenant_deleted_at: string | null;
   }>(
     `SELECT
-       u.id, u.tenant_id, u.email, u.full_name, u.status,
+       u.id, u.tenant_id, u.branch_id, u.email, u.full_name, u.status,
        t.status AS tenant_status, t.name_ar AS tenant_name_ar,
        t.name_en AS tenant_name_en, t.slug AS tenant_slug,
        t.deleted_at AS tenant_deleted_at
@@ -798,6 +855,7 @@ export async function resolveSession(
     sessionId: session.id,
     userId: user.id,
     tenantId: user.tenant_id,
+    branchId: user.branch_id,
     tenantNameAr: user.tenant_name_ar,
     tenantNameEn: user.tenant_name_en,
     tenantSlug: user.tenant_slug,

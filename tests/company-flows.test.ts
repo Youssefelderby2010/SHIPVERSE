@@ -34,7 +34,7 @@ describe('Company Onboarding, Quotas & Health Endpoint', () => {
 
   it('supports self-service registration -> pending review -> approval -> quota enforcement', async () => {
     const db = createSqliteAdapter(':memory:');
-    const env = { SHIPVERSE_OWNER_PASSCODE: 'Pass#123456', SHIPVERSE_ENV: 'test' };
+    const env = { SHIPVERSE_OWNER_PASSCODE: 'Pass#123456789012', SHIPVERSE_ENV: 'test' };
     try {
       applyMigrationsToSqlite(db, path.resolve(process.cwd(), 'migrations'));
 
@@ -45,7 +45,7 @@ describe('Company Onboarding, Quotas & Health Endpoint', () => {
             fullName: 'Owner',
             email: 'owner@shipverse.test',
             password: 'OwnerPassword!2026',
-            passcode: 'Pass#123456',
+            passcode: 'Pass#123456789012',
           }),
         }),
         db,
