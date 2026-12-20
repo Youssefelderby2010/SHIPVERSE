@@ -41,6 +41,17 @@ export async function apiRequest<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
+  // A healthy SHIPVERSE API always answers JSON. HTML (e.g. the SPA fallback when no Worker serves
+  // /api/*) or any other body means the API is unreachable/misrouted — never treat it as success.
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!contentType.toLowerCase().includes('json')) {
+    throw new ApiError(
+      response.status,
+      'INVALID_API_RESPONSE',
+      'The API returned an unexpected non-JSON response.',
+    );
+  }
+
   const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     throw new ApiError(

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { BootstrapStatus, Locale, SessionUserInfo } from './shared/types.ts';
+import { isBootstrapStatus } from './client/bootstrap.ts';
 import { apiRequest, setMemorySessionToken } from './client/api.ts';
 import { AuthView } from './client/components/AuthView.tsx';
 import { CourierPwaView } from './client/components/CourierPwaView.tsx';
@@ -31,6 +32,7 @@ function AppContent() {
     passcodeRequired: false,
     setupAllowed: false,
   });
+  const [apiUnavailable, setApiUnavailable] = useState(false);
 
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -39,14 +41,27 @@ function AppContent() {
 
   const hydrate = useCallback(async () => {
     try {
-      const [boot, me] = await Promise.all([
+      // Independent requests: a failing /me must not hide a valid bootstrap status (and vice versa).
+      const [bootResult, meResult] = await Promise.allSettled([
         apiRequest<BootstrapStatus>('/api/auth/bootstrap-status'),
         apiRequest<{ authenticated: boolean; user: SessionUserInfo | null }>('/api/auth/me'),
       ]);
-      setBootstrap(boot);
-      setUser(me.authenticated ? me.user : null);
-    } catch {
-      setUser(null);
+
+      if (bootResult.status === 'fulfilled' && isBootstrapStatus(bootResult.value)) {
+        setBootstrap(bootResult.value);
+        setApiUnavailable(false);
+      } else {
+        // Never fall back to the default "passcode not configured" state: that would blame the
+        // secret for what is really an unreachable/misrouted API.
+        setApiUnavailable(true);
+      }
+
+      if (meResult.status === 'fulfilled') {
+        const me = meResult.value;
+        setUser(me.authenticated === true ? me.user : null);
+      } else {
+        setUser(null);
+      }
     } finally {
       setInitializing(false);
     }
@@ -117,6 +132,7 @@ function AppContent() {
           onToggleLocale={handleToggleLocale}
           onOpenTracking={() => setShowPublicTrack(true)}
           bootstrap={bootstrap}
+          serviceUnavailable={apiUnavailable}
           onAuthenticated={(authenticatedUser) => {
             setShowPublicTrack(false);
             setUser(authenticatedUser);

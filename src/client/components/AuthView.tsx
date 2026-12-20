@@ -202,12 +202,15 @@ export function AuthView({
   onToggleLocale,
   onOpenTracking,
   bootstrap,
+  serviceUnavailable = false,
   onAuthenticated,
 }: {
   locale: Locale;
   onToggleLocale: () => void;
   onOpenTracking?: () => void;
   bootstrap: BootstrapStatus;
+  /** True when /api/auth/bootstrap-status could not be loaded or returned an invalid payload. */
+  serviceUnavailable?: boolean;
   onAuthenticated: (user: SessionUserInfo) => void;
 }) {
   const [mode, setMode] = useState<AuthMode>('tenant_login');
@@ -252,6 +255,8 @@ export function AuthView({
   const showOwnerSetup =
     mode === 'platform_login' && bootstrap.setupAllowed && !bootstrap.ownerInitialized;
   const showOwnerReset = mode === 'platform_login' && !showOwnerSetup && ownerResetOpen;
+  // Recovery needs a reachable API AND a configured passcode; the two causes get different messages.
+  const recoveryDisabled = serviceUnavailable || !bootstrap.passcodeRequired;
 
   const pillars: Array<{ icon: ShipverseIconName; title: string; desc: string }> = [
     {
@@ -643,6 +648,11 @@ export function AuthView({
               </div>
             ) : null}
 
+            {serviceUnavailable ? (
+              <div className="mb-5">
+                <AlertBanner tone="warning" message={t(locale, 'apiUnavailableNote')} />
+              </div>
+            ) : null}
             {error ? (
               <div className="mb-5">
                 <AlertBanner
@@ -1019,7 +1029,7 @@ export function AuthView({
                   <span>{t(locale, 'backToLogin')}</span>
                 </button>
 
-                {!bootstrap.passcodeRequired ? (
+                {!serviceUnavailable && !bootstrap.passcodeRequired ? (
                   <AlertBanner tone="warning" message={t(locale, 'ownerResetUnavailableNote')} />
                 ) : null}
 
@@ -1034,7 +1044,7 @@ export function AuthView({
                     placeholder={t(locale, 'emailPlaceholder')}
                     value={resetEmail}
                     onChange={setResetEmail}
-                    disabled={!bootstrap.passcodeRequired}
+                    disabled={recoveryDisabled}
                   />
                 </FormField>
 
@@ -1042,7 +1052,7 @@ export function AuthView({
                   <PasswordInput
                     locale={locale}
                     required
-                    disabled={!bootstrap.passcodeRequired}
+                    disabled={recoveryDisabled}
                     value={resetPasscode}
                     onChange={setResetPasscode}
                   />
@@ -1053,7 +1063,7 @@ export function AuthView({
                     locale={locale}
                     required
                     minLength={10}
-                    disabled={!bootstrap.passcodeRequired}
+                    disabled={recoveryDisabled}
                     autoComplete="new-password"
                     showStrength
                     value={resetNewPassword}
@@ -1063,7 +1073,7 @@ export function AuthView({
 
                 <button
                   type="submit"
-                  disabled={loading || !bootstrap.passcodeRequired}
+                  disabled={loading || recoveryDisabled}
                   className={`${primaryBtnClass} w-full h-11 mt-1`}
                 >
                   {loading ? (

@@ -128,6 +128,8 @@ export const translations = {
       'أدخل بريد مالك المنصة ورمز التهيئة SHIPVERSE_OWNER_PASSCODE (16 حرفًا على الأقل) لتعيين كلمة مرور جديدة مختلفة عن الرمز. سيتم إنهاء جميع الجلسات النشطة تلقائيًا.',
     ownerResetUnavailableNote:
       'استعادة كلمة المرور غير مفعّلة لأن متغير البيئة SHIPVERSE_OWNER_PASSCODE غير مضبوط (أو أقل من 16 حرفًا) على الخادم. اضبطه في إعدادات الأسرار (Secrets) ثم أعد المحاولة.',
+    apiUnavailableNote:
+      'تعذّر الاتصال بخدمة SHIPVERSE أو أنها لا ترد بشكل صحيح، لذلك لا يمكن التحقق من إعدادات الخادم الآن. أعد المحاولة بعد قليل أو تواصل مع مسؤول النظام.',
     newPasswordLabel: 'كلمة المرور الجديدة',
     resetPasswordButton: 'تحديث كلمة المرور',
     resettingPassword: 'جاري التحديث...',
@@ -436,6 +438,8 @@ export const translations = {
       'Enter the primary owner email and the server SHIPVERSE_OWNER_PASSCODE secret (at least 16 characters) to set a new password different from the passcode. All active sessions will be revoked.',
     ownerResetUnavailableNote:
       'Password recovery is unavailable because SHIPVERSE_OWNER_PASSCODE is not configured (or is shorter than 16 characters) on the server. Set it in your Secrets settings and try again.',
+    apiUnavailableNote:
+      'Cannot reach the SHIPVERSE service, or it is not responding correctly, so server settings cannot be checked right now. Try again shortly or contact your system administrator.',
     newPasswordLabel: 'New password',
     resetPasswordButton: 'Update password',
     resettingPassword: 'Updating...',

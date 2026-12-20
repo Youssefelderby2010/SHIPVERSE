@@ -2,6 +2,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { handleApiRequest } from '../src/server/app.ts';
 import { applyMigrationsToSqlite, createSqliteAdapter } from '../src/server/db/sqlite.ts';
+import { evaluateSubscriptionAccess } from '../src/server/services/subscription.ts';
 
 const ENV = { SHIPVERSE_OWNER_PASSCODE: 'Pass#123456789012', SHIPVERSE_ENV: 'test' };
 
@@ -205,5 +206,135 @@ describe('Subscription Lifecycle Enforcement & A.12 Decoupling', () => {
     } finally {
       db.close?.();
     }
+  });
+});
+
+describe('Subscription Date Validation (SUBSCRIPTION_INVALID_DATES)', () => {
+  const NOW = '2026-06-15T12:00:00.000Z';
+
+  it('denies access with SUBSCRIPTION_INVALID_DATES for invalid starts_at', async () => {
+    const unitEval = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: 'not-a-valid-date', endsAt: '2026-12-31T00:00:00.000Z' },
+      NOW,
+    );
+    expect(unitEval.allowed).toBe(false);
+    expect(unitEval.isExpired).toBe(false);
+    expect(unitEval.code).toBe('SUBSCRIPTION_INVALID_DATES');
+
+    const emptyEval = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: '   ', endsAt: null },
+      NOW,
+    );
+    expect(emptyEval.allowed).toBe(false);
+    expect(emptyEval.code).toBe('SUBSCRIPTION_INVALID_DATES');
+
+    const { db, tenantToken, tenantId } = await setupPlatformAndTenant();
+    try {
+      await db.run(`UPDATE tenant_subscriptions SET starts_at = ? WHERE tenant_id = ?`, [
+        'invalid-start',
+        tenantId,
+      ]);
+
+      const loginRes = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin@testsub.test', password: 'AdminPassword!2026' }),
+        }),
+        db,
+        ENV,
+      );
+      expect(loginRes.status).toBe(403);
+      expect(((await loginRes.json()) as { error: string }).error).toBe(
+        'SUBSCRIPTION_INVALID_DATES',
+      );
+
+      const meRes = await handleApiRequest(api('/api/auth/me', tenantToken), db, ENV);
+      expect(meRes.status).toBe(200);
+      expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(false);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('denies access with SUBSCRIPTION_INVALID_DATES for invalid ends_at', async () => {
+    const unitEval = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: '2026-01-01T00:00:00.000Z', endsAt: 'bad-end-date' },
+      NOW,
+    );
+    expect(unitEval.allowed).toBe(false);
+    expect(unitEval.isExpired).toBe(false);
+    expect(unitEval.code).toBe('SUBSCRIPTION_INVALID_DATES');
+
+    const emptyEval = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: '2026-01-01T00:00:00.000Z', endsAt: '' },
+      NOW,
+    );
+    expect(emptyEval.allowed).toBe(false);
+    expect(emptyEval.code).toBe('SUBSCRIPTION_INVALID_DATES');
+
+    const { db, tenantToken, tenantId } = await setupPlatformAndTenant();
+    try {
+      await db.run(`UPDATE tenant_subscriptions SET ends_at = ? WHERE tenant_id = ?`, [
+        '99/99/2026',
+        tenantId,
+      ]);
+
+      const loginRes = await handleApiRequest(
+        api('/api/auth/tenant/login', undefined, {
+          method: 'POST',
+          body: JSON.stringify({ email: 'admin@testsub.test', password: 'AdminPassword!2026' }),
+        }),
+        db,
+        ENV,
+      );
+      expect(loginRes.status).toBe(403);
+      expect(((await loginRes.json()) as { error: string }).error).toBe(
+        'SUBSCRIPTION_INVALID_DATES',
+      );
+
+      const meRes = await handleApiRequest(api('/api/auth/me', tenantToken), db, ENV);
+      expect(meRes.status).toBe(200);
+      expect(((await meRes.json()) as { authenticated: boolean }).authenticated).toBe(false);
+    } finally {
+      db.close?.();
+    }
+  });
+
+  it('denies access with SUBSCRIPTION_NOT_STARTED for valid future starts_at', () => {
+    const result = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: '2026-07-01T00:00:00.000Z', endsAt: '2027-07-01T00:00:00.000Z' },
+      NOW,
+    );
+    expect(result.allowed).toBe(false);
+    expect(result.isExpired).toBe(false);
+    expect(result.code).toBe('SUBSCRIPTION_NOT_STARTED');
+  });
+
+  it('denies access with SUBSCRIPTION_EXPIRED for expired ends_at', () => {
+    const result = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: '2026-01-01T00:00:00.000Z', endsAt: '2026-06-15T12:00:00.000Z' },
+      NOW,
+    );
+    expect(result.allowed).toBe(false);
+    expect(result.isExpired).toBe(true);
+    expect(result.code).toBe('SUBSCRIPTION_EXPIRED');
+  });
+
+  it('allows access for a valid active subscription (with or without ends_at)', () => {
+    const bounded = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: '2026-01-01T00:00:00.000Z', endsAt: '2026-12-31T23:59:59.000Z' },
+      NOW,
+    );
+    expect(bounded.allowed).toBe(true);
+    expect(bounded.isExpired).toBe(false);
+    expect(bounded.code).toBe('OK');
+
+    const openEnded = evaluateSubscriptionAccess(
+      { status: 'active', startsAt: '2026-01-01T00:00:00.000Z', endsAt: null },
+      NOW,
+    );
+    expect(openEnded.allowed).toBe(true);
+    expect(openEnded.isExpired).toBe(false);
+    expect(openEnded.code).toBe('OK');
   });
 });

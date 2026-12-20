@@ -3,6 +3,16 @@
 # without explicit operator approval.
 # Never store secrets or passcodes in this file.
 # Set secrets via: wrangler secret put SHIPVERSE_OWNER_PASSCODE --env production
+#
+# NOTE (actual deployment = Cloudflare Pages, Advanced Mode):
+# The live site is the Pages project "shipverse" connected to GitHub. Pages does NOT read this
+# file (it has no `pages_build_output_dir`), so `main`, `[assets]` and `[env.*]` below are
+# Workers-only settings and are ignored there. Pages uses its dashboard configuration:
+# D1 binding `DB`, secret SHIPVERSE_OWNER_PASSCODE and compatibility settings (a compatibility
+# date >= 2026-08-04 enables nodejs_compat by default).
+# Do NOT add `pages_build_output_dir` here: it would make this file the source of truth and
+# override the dashboard bindings. The API is built into dist/_worker.js by
+# `npm run build` (scripts/build-pages-worker.mjs); public/_routes.json routes /api/* to it.
 
 name = "shipverse"
 main = "src/worker.ts"

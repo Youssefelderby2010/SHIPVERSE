@@ -3,6 +3,17 @@
 هذا الدليل مخصص لتشغيل SHIPVERSE على Cloudflare Workers وقاعدة بيانات Cloudflare D1 الحقيقية بأمان تام.
 **لم يتم تنفيذ أي اتصال أو ترحيل أو نشر على قاعدة الإنتاج في هذه المهمة.**
 
+## 0. النشر الفعلي: Cloudflare Pages (Advanced Mode)
+
+الموقع منشور كمشروع **Cloudflare Pages** باسم `shipverse` متصل بـ GitHub، وليس كـ Worker مستقل.
+
+- أمر البناء `npm run build` ينفّذ `vite build` ثم `node scripts/build-pages-worker.mjs`، فيُنتج `dist/_worker.js` (واجهة الـ API من `src/worker.ts`).
+- الملف `public/_routes.json` يوجّه `/api/*` فقط إلى الـ Worker؛ بقية الطلبات تُخدَم من الملفات الثابتة في `dist`.
+- الإعدادات (ربط D1 باسم `DB`، والسر `SHIPVERSE_OWNER_PASSCODE`، وتاريخ التوافق) تُدار من لوحة تحكم Pages، لأن Pages لا يقرأ `wrangler.toml` الحالي.
+- الأسرار في Pages منفصلة بين **Production** و**Preview**؛ اضبطها لكل بيئة تحتاجها، ولا تربط Preview بقاعدة الإنتاج.
+- تحقق سريع بعد أي نشر: `GET /api/health` يجب أن يرجع JSON، و`GET /api/auth/bootstrap-status` يجب أن يرجع `passcodeRequired: true` عند ضبط السر بطول 16 حرفًا أو أكثر.
+- أقسام `wrangler deploy` الواردة أدناه خاصة بنمط Worker المستقل ولا تُستخدم في النشر الحالي.
+
 ## 1. بيانات قاعدة البيانات المعتمدة (Production)
 
 - **Database Name:** `shipverse-db`

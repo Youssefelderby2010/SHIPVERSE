@@ -16,7 +16,8 @@ export interface SubscriptionEvaluation {
     | 'SUBSCRIPTION_MISSING'
     | 'SUBSCRIPTION_NOT_STARTED'
     | 'SUBSCRIPTION_EXPIRED'
-    | 'SUBSCRIPTION_SUSPENDED';
+    | 'SUBSCRIPTION_SUSPENDED'
+    | 'SUBSCRIPTION_INVALID_DATES';
   message: string;
 }
 
@@ -25,6 +26,7 @@ export interface SubscriptionEvaluation {
  * - Tenants remain `active` even if a subscription lapses or is suspended;
  *   we never auto-suspend the tenant record or delete any data.
  * - `trial` and `active` allow access only while within `[starts_at, ends_at]`.
+ * - Any present but unparseable `starts_at` or `ends_at` fails closed with `SUBSCRIPTION_INVALID_DATES`.
  * - `past_due`, `suspended`, `cancelled`, not-yet-started, or expired `ends_at` block access cleanly.
  */
 export function evaluateSubscriptionAccess(
@@ -42,8 +44,45 @@ export function evaluateSubscriptionAccess(
   }
 
   const nowMs = Date.parse(nowIso);
-  const notStarted = Boolean(sub.startsAt && Date.parse(sub.startsAt) > nowMs);
-  const isExpired = Boolean(sub.endsAt && Date.parse(sub.endsAt) <= nowMs);
+  if (!Number.isFinite(nowMs)) {
+    return {
+      allowed: false,
+      isExpired: false,
+      code: 'SUBSCRIPTION_INVALID_DATES',
+      message: 'Subscription evaluation timestamp is invalid.',
+    };
+  }
+
+  let startsAtMs: number | null = null;
+  if (sub.startsAt !== undefined && sub.startsAt !== null) {
+    startsAtMs = Date.parse(sub.startsAt);
+    if (!Number.isFinite(startsAtMs)) {
+      return {
+        allowed: false,
+        isExpired: false,
+        code: 'SUBSCRIPTION_INVALID_DATES',
+        message:
+          'Company subscription has an invalid start date. Please contact the platform administrator.',
+      };
+    }
+  }
+
+  let endsAtMs: number | null = null;
+  if (sub.endsAt !== undefined && sub.endsAt !== null) {
+    endsAtMs = Date.parse(sub.endsAt);
+    if (!Number.isFinite(endsAtMs)) {
+      return {
+        allowed: false,
+        isExpired: false,
+        code: 'SUBSCRIPTION_INVALID_DATES',
+        message:
+          'Company subscription has an invalid end date. Please contact the platform administrator.',
+      };
+    }
+  }
+
+  const notStarted = startsAtMs !== null && startsAtMs > nowMs;
+  const isExpired = endsAtMs !== null && endsAtMs <= nowMs;
 
   if (sub.status === 'suspended' || sub.status === 'cancelled') {
     return {

@@ -1,5 +1,6 @@
 import { handleApiRequest } from './server/app.ts';
 import type { D1DatabaseLike } from './server/db/d1.ts';
+import type { DatabaseAdapter } from './server/db/types.ts';
 import { resolveWorkerDatabase } from './server/db/worker-factory.ts';
 import type { ServerEnv } from './server/services/auth.ts';
 
@@ -12,17 +13,40 @@ export interface ShipverseWorkerEnv extends ServerEnv {
   ASSETS?: StaticAssetsBinding;
 }
 
+function jsonError(status: number, error: string, message: string): Response {
+  return new Response(JSON.stringify({ error, message }), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
 /**
- * Cloudflare Workers entry point for SHIPVERSE.
- * Strictly binds to Cloudflare D1 (env.DB) — never imports node:sqlite.
+ * Cloudflare entry point for SHIPVERSE.
+ * - Cloudflare Pages Advanced Mode: bundled to dist/_worker.js (scripts/build-pages-worker.mjs).
+ *   public/_routes.json sends only /api/* here; everything else is served from static assets.
+ * - Strictly binds to Cloudflare D1 (env.DB) — never imports node:sqlite.
  */
 export default {
   async fetch(request: Request, env: ShipverseWorkerEnv): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith('/api/')) {
+      let db: DatabaseAdapter;
       try {
-        const db = resolveWorkerDatabase(env);
+        db = resolveWorkerDatabase(env);
+      } catch {
+        return jsonError(
+          503,
+          'DATABASE_BINDING_UNAVAILABLE',
+          'Service database binding is not configured.',
+        );
+      }
+
+      try {
         return await handleApiRequest(
           request,
           db,
@@ -33,20 +57,8 @@ export default {
           { trustCfConnectingIp: true },
         );
       } catch {
-        return new Response(
-          JSON.stringify({
-            error: 'DATABASE_BINDING_UNAVAILABLE',
-            message: 'Service database binding is not configured.',
-          }),
-          {
-            status: 503,
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'no-store',
-              'X-Content-Type-Options': 'nosniff',
-            },
-          },
-        );
+        // Never leak internals, secrets or stack traces; never mislabel as a binding problem.
+        return jsonError(500, 'INTERNAL_ERROR', 'Unexpected server error.');
       }
     }
 
