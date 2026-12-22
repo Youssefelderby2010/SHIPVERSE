@@ -1,6 +1,12 @@
 import { useState, type FormEvent, type KeyboardEvent } from 'react';
 import authHeroImg from '../../assets/images/shipverse_auth_hero_1797676037503.jpg';
-import type { BootstrapStatus, Locale, SessionUserInfo } from '../../shared/types.ts';
+import {
+  SUPPORTED_REGIONS,
+  getRegionByCountry,
+  type BootstrapStatus,
+  type Locale,
+  type SessionUserInfo,
+} from '../../shared/types.ts';
 import { apiRequest, ApiError, setMemorySessionToken } from '../api.ts';
 import { t } from '../i18n.ts';
 import { AppIcon, BrandLogo, type ShipverseIconName } from '../icons.tsx';
@@ -246,10 +252,14 @@ export function AuthView({
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPhone, setAdminPhone] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
-  const [countryCode, setCountryCode] = useState('SA');
-  const [currencyCode, setCurrencyCode] = useState('SAR');
+  const [countryCode, setCountryCode] = useState('EG');
+  const [currencyCode, setCurrencyCode] = useState('EGP');
   const [city, setCity] = useState('');
   const [notes, setNotes] = useState('');
+
+  const selectedRegion = getRegionByCountry(countryCode) ?? SUPPORTED_REGIONS[0];
+  const egyptRegions = SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'egypt');
+  const gulfRegions = SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'gulf');
 
   const isRtl = locale === 'ar';
   const showOwnerSetup =
@@ -484,8 +494,8 @@ export function AuthView({
           <div className="pt-7 border-t border-white/15 space-y-5">
             {pillars.map((pillar) => (
               <div key={pillar.title} className="flex items-start gap-3.5">
-                <span className="mt-0.5 text-teal-300 shrink-0">
-                  <AppIcon name={pillar.icon} variant="action" />
+                <span className="w-9 h-9 rounded-xl bg-teal-400/12 border border-teal-300/25 text-teal-300 inline-flex items-center justify-center shrink-0">
+                  <AppIcon name={pillar.icon} variant="action" duotone />
                 </span>
                 <div className="min-w-0 space-y-0.5">
                   <div className="text-sm font-semibold text-[var(--sv-brand-panel-text)]">
@@ -677,8 +687,8 @@ export function AuthView({
             {mode === 'register_company' ? (
               regSubmitted ? (
                 <div className="py-8 text-center space-y-4">
-                  <div className="w-14 h-14 rounded-2xl bg-[var(--sv-success-soft)] border border-[var(--sv-success-soft-border)] text-[var(--sv-success-text)] flex items-center justify-center mx-auto">
-                    <AppIcon name="success" size={28} />
+                  <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-[var(--sv-success-soft)] to-[var(--sv-blue-soft)] border border-[var(--sv-success-soft-border)] shadow-[var(--sv-shadow-sm)] text-[var(--sv-success-text)] flex items-center justify-center mx-auto">
+                    <AppIcon name="success" size={30} duotone />
                   </div>
                   <div className="space-y-1.5">
                     <h3 className="text-lg font-bold text-[var(--sv-text)]">
@@ -787,29 +797,65 @@ export function AuthView({
                             icon="mapPin"
                             dir={isRtl ? 'rtl' : 'ltr'}
                             required
+                            placeholder={
+                              isRtl ? selectedRegion.defaultCityAr : selectedRegion.defaultCityEn
+                            }
                             value={city}
                             onChange={setCity}
                           />
                         </FormField>
                         <FormField label={t(locale, 'countryLabel')}>
-                          <input
-                            className={`${inputClass} font-mono uppercase`}
+                          <select
+                            className={inputClass}
                             required
-                            maxLength={2}
-                            dir="ltr"
                             value={countryCode}
-                            onChange={(e) => setCountryCode(e.target.value.toUpperCase())}
-                          />
+                            onChange={(e) => {
+                              const nextCode = e.target.value;
+                              setCountryCode(nextCode);
+                              const preset = getRegionByCountry(nextCode);
+                              if (preset) {
+                                setCurrencyCode(preset.currencyCode);
+                              }
+                            }}
+                          >
+                            <optgroup label={t(locale, 'regionEgypt')}>
+                              {egyptRegions.map((r) => (
+                                <option key={r.countryCode} value={r.countryCode}>
+                                  {isRtl ? r.nameAr : r.nameEn} ({r.countryCode})
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label={t(locale, 'regionGulf')}>
+                              {gulfRegions.map((r) => (
+                                <option key={r.countryCode} value={r.countryCode}>
+                                  {isRtl ? r.nameAr : r.nameEn} ({r.countryCode})
+                                </option>
+                              ))}
+                            </optgroup>
+                          </select>
                         </FormField>
                         <FormField label={t(locale, 'currencyLabel')}>
-                          <input
-                            className={`${inputClass} font-mono uppercase`}
+                          <select
+                            className={inputClass}
                             required
-                            maxLength={3}
-                            dir="ltr"
                             value={currencyCode}
-                            onChange={(e) => setCurrencyCode(e.target.value.toUpperCase())}
-                          />
+                            onChange={(e) => setCurrencyCode(e.target.value)}
+                          >
+                            <optgroup label={t(locale, 'regionEgypt')}>
+                              {egyptRegions.map((r) => (
+                                <option key={r.currencyCode} value={r.currencyCode}>
+                                  {isRtl ? r.nameAr : r.nameEn} — {r.currencyCode}
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label={t(locale, 'regionGulf')}>
+                              {gulfRegions.map((r) => (
+                                <option key={r.currencyCode} value={r.currencyCode}>
+                                  {isRtl ? r.nameAr : r.nameEn} — {r.currencyCode}
+                                </option>
+                              ))}
+                            </optgroup>
+                          </select>
                         </FormField>
                       </div>
 
@@ -856,6 +902,7 @@ export function AuthView({
                             type="tel"
                             dir="ltr"
                             required
+                            placeholder={selectedRegion.phonePlaceholder}
                             className="font-mono"
                             value={adminPhone}
                             onChange={setAdminPhone}
@@ -1170,8 +1217,8 @@ export function AuthView({
           <div className="lg:hidden mt-6 px-1 space-y-3.5 max-w-[540px] w-full mx-auto">
             {pillars.map((pillar) => (
               <div key={pillar.title} className="flex items-start gap-3">
-                <span className="mt-0.5 text-[var(--sv-accent-text)] shrink-0">
-                  <AppIcon name={pillar.icon} variant="table" />
+                <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-[var(--sv-accent-soft)] to-[var(--sv-blue-soft)] border border-[var(--sv-accent-soft-border)] text-[var(--sv-accent-text)] inline-flex items-center justify-center shrink-0">
+                  <AppIcon name={pillar.icon} variant="table" duotone />
                 </span>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-[var(--sv-text)]">{pillar.title}</div>

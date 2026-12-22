@@ -66,7 +66,7 @@ export function CourierPwaView({
   const [deliverTarget, setDeliverTarget] = useState<ShipmentDTO | null>(null);
   const [payMethod, setPayMethod] = useState<'cash' | 'card' | 'bank_transfer'>('cash');
 
-  const currency = user.currencyCode || 'SAR';
+  const currency = user.currencyCode || 'EGP';
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -260,7 +260,7 @@ export function CourierPwaView({
                   : 'text-[var(--sv-text-secondary)] hover:bg-[var(--sv-surface-subtle)]'
               }`}
             >
-              <AppIcon name={item.icon} variant="table" />
+              <AppIcon name={item.icon} variant="table" duotone={tab === item.id} />
               <span>{item.label}</span>
               {item.badge ? (
                 <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-[var(--sv-accent)] text-white tabular-nums">
@@ -627,10 +627,10 @@ export function CourierPwaView({
           <div className="max-w-lg mx-auto bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-2xl sm:rounded-xl p-5 space-y-4 shadow-[var(--sv-shadow-xs)]">
             <div className="flex items-center gap-3">
               <div
-                className="w-12 h-12 rounded-2xl bg-[var(--sv-accent-soft)] border border-[var(--sv-accent-soft-border)] flex items-center justify-center text-[var(--sv-accent-text)] font-bold shrink-0"
+                className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[var(--sv-accent-soft)] to-[var(--sv-blue-soft)] border border-[var(--sv-accent-soft-border)] shadow-[var(--sv-shadow-xs)] flex items-center justify-center text-[var(--sv-accent-text)] font-bold shrink-0"
                 aria-hidden="true"
               >
-                <AppIcon name="user" size={22} />
+                <AppIcon name="user" size={22} duotone />
               </div>
               <div className="min-w-0">
                 <p className="text-base font-semibold truncate">{user.fullName}</p>
@@ -711,10 +711,14 @@ export function CourierPwaView({
                     aria-hidden="true"
                   />
                 ) : null}
-                <span className="relative">
-                  <AppIcon name={item.icon} variant="header" />
+                <span
+                  className={`relative inline-flex items-center justify-center px-3.5 py-1 rounded-full transition-colors duration-150 ${
+                    isActive ? 'bg-[var(--sv-accent-soft)]' : ''
+                  }`}
+                >
+                  <AppIcon name={item.icon} variant="header" duotone={isActive} />
                   {item.badge ? (
-                    <span className="absolute -top-1.5 -end-2.5 px-1 min-w-[16px] h-[16px] text-[9px] font-bold rounded-full bg-[var(--sv-accent)] text-[var(--sv-accent-contrast)] inline-flex items-center justify-center tabular-nums ring-2 ring-[var(--sv-surface)]">
+                    <span className="absolute -top-1 end-0.5 px-1 min-w-[16px] h-[16px] text-[9px] font-bold rounded-full bg-[var(--sv-accent)] text-[var(--sv-accent-contrast)] inline-flex items-center justify-center tabular-nums ring-2 ring-[var(--sv-surface)]">
                       {item.badge}
                     </span>
                   ) : null}

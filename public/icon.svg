@@ -1,6 +1,34 @@
 <svg width="512" height="512" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect width="32" height="32" rx="7" fill="#0F172A"/>
-  <path d="M8 12.25L16 7.5L24 12.25L16 17L8 12.25Z" stroke="#2DD4BF" stroke-width="2" stroke-linejoin="round"/>
-  <path d="M8 16.75L16 21.5L24 16.75" stroke="#38BDF8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M11 21.75L16 24.75L21 21.75" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="sv-bg" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#091529"/>
+    </linearGradient>
+    <radialGradient id="sv-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(16 9) rotate(90) scale(20)">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#0284C7" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sv-top" x1="7.4" y1="6.8" x2="24.6" y2="16.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <linearGradient id="sv-left" x1="7.4" y1="12.65" x2="15.45" y2="25.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="sv-right" x1="16.55" y1="17.15" x2="24.6" y2="25.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#0D7377" stop-opacity="0.88"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="8.5" fill="url(#sv-bg)"/>
+  <rect width="32" height="32" rx="8.5" fill="url(#sv-glow)"/>
+  <rect x="0.4" y="0.4" width="31.2" height="31.2" rx="8.1" stroke="rgba(255,255,255,0.14)" stroke-width="0.65"/>
+  <path d="M16 6.8L24.6 11.65L16 16.5L7.4 11.65L16 6.8Z" fill="url(#sv-top)"/>
+  <path d="M11.15 9.53L12.65 8.69L21.25 13.54L19.75 14.38L11.15 9.53Z" fill="#0F172A" fill-opacity="0.22"/>
+  <path d="M16 6.8L20.3 9.22L11.7 14.07L7.4 11.65L16 6.8Z" fill="#FFFFFF" fill-opacity="0.16"/>
+  <path d="M7.4 12.65L15.45 17.15V25.2L7.4 20.65V12.65Z" fill="url(#sv-left)"/>
+  <path d="M24.6 12.65L16.55 17.15V25.2L24.6 20.65V12.65Z" fill="url(#sv-right)"/>
+  <path d="M16.55 17.15L24.6 12.65" stroke="#99F6E4" stroke-opacity="0.55" stroke-width="0.55" stroke-linecap="round"/>
 </svg>

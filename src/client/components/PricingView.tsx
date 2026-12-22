@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import {
+  SUPPORTED_REGIONS,
   formatMinorUnits,
+  getRegionByCurrency,
   type Locale,
   type PricingQuoteDTO,
   type PricingRuleDTO,
@@ -57,8 +59,13 @@ export function PricingView({
   const [status, setStatus] = useState<'active' | 'inactive'>('active');
 
   // Quote calculator
-  const [qOrigin, setQOrigin] = useState('الرياض');
-  const [qDest, setQDest] = useState('جدة');
+  const initialRegion = getRegionByCurrency(currencyCode) ?? SUPPORTED_REGIONS[0];
+  const [qOrigin, setQOrigin] = useState(
+    locale === 'ar' ? initialRegion.defaultCityAr : initialRegion.defaultCityEn,
+  );
+  const [qDest, setQDest] = useState(
+    locale === 'ar' ? initialRegion.secondaryCityAr : initialRegion.secondaryCityEn,
+  );
   const [qWeight, setQWeight] = useState('2000');
   const [qPayType, setQPayType] = useState<'cod' | 'prepaid'>('cod');
   const [qCodAmount, setQCodAmount] = useState('150');
@@ -488,6 +495,7 @@ export function PricingView({
                 className={inputClass}
                 value={originCity}
                 onChange={(e) => setOriginCity(e.target.value)}
+                placeholder={locale === 'ar' ? initialRegion.defaultCityAr : initialRegion.defaultCityEn}
               />
             </FormField>
             <FormField
@@ -497,6 +505,7 @@ export function PricingView({
                 className={inputClass}
                 value={destinationCity}
                 onChange={(e) => setDestinationCity(e.target.value)}
+                placeholder={locale === 'ar' ? initialRegion.secondaryCityAr : initialRegion.secondaryCityEn}
               />
             </FormField>
             <FormField

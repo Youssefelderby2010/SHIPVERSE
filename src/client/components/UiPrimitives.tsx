@@ -71,13 +71,13 @@ export function KpiCard({
       : null;
 
   return (
-    <div className="bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-2xl sm:rounded-xl p-3.5 sm:p-5 shadow-[var(--sv-shadow-xs)] hover:border-[var(--sv-border-strong)] transition-colors min-w-0">
+    <div className="group bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-2xl sm:rounded-xl p-3.5 sm:p-5 shadow-[var(--sv-shadow-xs)] hover:border-[var(--sv-border-strong)] transition-colors min-w-0">
       <div className="flex items-start justify-between gap-2 sm:gap-3">
         <span className="text-[11px] sm:text-xs font-medium text-[var(--sv-text-subtle)] leading-4 sm:leading-5 min-w-0 break-words">
           {label}
         </span>
-        <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[var(--sv-surface-subtle)] border border-[var(--sv-border-subtle)] flex items-center justify-center text-[var(--sv-accent-text)] shrink-0">
-          <AppIcon name={icon} variant="kpi" />
+        <span className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-[var(--sv-accent-soft)] to-[var(--sv-blue-soft)] border border-[var(--sv-accent-soft-border)] flex items-center justify-center text-[var(--sv-accent-text)] shrink-0 shadow-[var(--sv-shadow-xs)] transition-transform duration-200 group-hover:scale-105">
+          <AppIcon name={icon} variant="kpi" duotone />
         </span>
       </div>
       <div className="mt-2.5 sm:mt-3 flex flex-wrap items-baseline gap-1.5 sm:gap-2 min-w-0">
@@ -251,9 +251,9 @@ export function IconButton({
       disabled={disabled}
       title={label}
       aria-label={label}
-      className={`inline-flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border border-transparent transition-colors cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35 ${toneClass}`}
+      className={`group inline-flex items-center justify-center w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border border-transparent transition-all duration-150 cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sv-accent)]/35 ${toneClass}`}
     >
-      <AppIcon name={icon} variant="table" />
+      <AppIcon name={icon} variant="table" className="transition-transform duration-150 group-hover:scale-105" />
     </button>
   );
 }
@@ -284,7 +284,9 @@ export function AlertBanner({
       className={`${cls} flex items-center justify-between gap-3`}
     >
       <div className="flex items-center gap-2.5 min-w-0">
-        <AppIcon name={icon} variant="action" />
+        <span className="w-7 h-7 rounded-lg bg-current/10 inline-flex items-center justify-center shrink-0">
+          <AppIcon name={icon} variant="action" duotone />
+        </span>
         <span className="leading-snug">{message}</span>
       </div>
       {onDismiss ? (
@@ -315,8 +317,8 @@ export function EmptyState({
 }) {
   return (
     <div className="bg-[var(--sv-surface)] border border-[var(--sv-border)] rounded-xl px-6 py-12 text-center shadow-[var(--sv-shadow-xs)]">
-      <div className="w-11 h-11 rounded-xl bg-[var(--sv-surface-subtle)] border border-[var(--sv-border)] flex items-center justify-center text-[var(--sv-text-subtle)] mx-auto">
-        <AppIcon name={icon} size={20} />
+      <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[var(--sv-accent-soft)] to-[var(--sv-surface-subtle)] border border-[var(--sv-border)] shadow-[var(--sv-shadow-xs)] flex items-center justify-center text-[var(--sv-accent-text)] mx-auto">
+        <AppIcon name={icon} size={24} duotone />
       </div>
       <h3 className="mt-4 text-sm font-semibold text-[var(--sv-text)]">{title}</h3>
       <p className="mt-1.5 text-sm text-[var(--sv-text-subtle)] max-w-md mx-auto leading-relaxed">
@@ -473,7 +475,7 @@ export const tableRowClass = 'hover:bg-[var(--sv-surface-hover)] transition-colo
 export function formatDateTime(iso: string | null, locale: Locale): string {
   if (!iso) return '—';
   try {
-    return new Intl.DateTimeFormat(locale === 'ar' ? 'ar-SA' : 'en-US', {
+    return new Intl.DateTimeFormat(locale === 'ar' ? 'ar-u-nu-latn' : 'en-US', {
       dateStyle: 'medium',
       timeStyle: 'short',
     }).format(new Date(iso));

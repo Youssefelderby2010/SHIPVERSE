@@ -1,75 +1,74 @@
+import { useId } from 'react';
 import type { LucideIcon, LucideProps } from 'lucide-react';
 import {
-  AlertCircle,
-  AlertTriangle,
   Archive,
   ArrowLeft,
   ArrowRight,
-  Ban,
-  Bell,
+  BellRing,
   Building2,
-  ChartNoAxesCombined,
+  ChartSpline,
   Check,
   CheckCheck,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  ClipboardList,
-  Clock,
-  Contact,
+  CircleAlert,
+  CircleCheck,
+  CirclePlay,
+  CircleSlash2,
+  Clock3,
   Copy,
-  CreditCard,
   Download,
   Eye,
   EyeOff,
+  FileClock,
   FilterX,
-  GitBranch,
-  Globe,
+  Globe2,
+  Inbox,
   Info,
   KeyRound,
-  LayoutDashboard,
-  Lock,
+  LayoutGrid,
+  LockKeyhole,
   LogOut,
   Mail,
   MapPin,
   Menu,
-  MessageSquare,
-  Moon,
-  Package,
+  MessageSquareText,
+  MoonStar,
+  Network,
+  Package2,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
-  Pencil,
-  Phone,
-  Play,
+  PhoneCall,
   Plus,
-  RefreshCw,
+  RotateCcw,
+  RotateCw,
   Route,
-  ScrollText,
   Search,
-  Send,
+  SendHorizontal,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  SquarePen,
   Store,
-  Sun,
-  Tag,
+  SunMedium,
+  Tags,
+  TriangleAlert,
   Truck,
-  Undo2,
-  User,
-  Users,
-  Wallet,
+  UserRound,
+  UsersRound,
+  WalletCards,
   WifiOff,
   X,
 } from 'lucide-react';
 
 /**
  * Standardized SHIPVERSE iconography constants.
- * Exclusively uses stroke-based Lucide Icons across the entire application.
+ * Exclusively uses crisp stroke-based Lucide Icons across the entire application.
  */
-export const ICON_STROKE = 1.85;
+export const ICON_STROKE = 1.8;
 
 export const ICON_SIZES = {
   sidebar: 20,
@@ -82,33 +81,33 @@ export const ICON_SIZES = {
 
 /**
  * Centralized icon registry mapped strictly to real implemented modules & actions.
- * No unused or fictional module icons are rendered in navigation.
+ * Uses modern, optically balanced Lucide glyphs with cohesive rounded geometry.
  */
 export const ShipverseIcons = {
   // Modules
-  dashboard: LayoutDashboard,
+  dashboard: LayoutGrid,
   companies: Building2,
-  requests: ClipboardList,
-  subscriptions: CreditCard,
-  analytics: ChartNoAxesCombined,
-  audit: ScrollText,
+  requests: Inbox,
+  subscriptions: WalletCards,
+  analytics: ChartSpline,
+  audit: FileClock,
   profile: Building2,
-  branches: GitBranch,
-  users: Users,
+  branches: Network,
+  users: UsersRound,
   couriers: Truck,
-  shipments: Package,
+  shipments: Package2,
   merchants: Store,
-  customers: Contact,
-  pricing: Tag,
-  finance: Wallet,
-  returns: Undo2,
-  complaints: MessageSquare,
-  notifications: Bell,
+  customers: UserRound,
+  pricing: Tags,
+  finance: WalletCards,
+  returns: RotateCcw,
+  complaints: MessageSquareText,
+  notifications: BellRing,
   security: ShieldCheck,
   shield: Shield,
   key: KeyRound,
-  lock: Lock,
-  user: User,
+  lock: LockKeyhole,
+  user: UserRound,
   route: Route,
   smartphone: Smartphone,
 
@@ -117,20 +116,20 @@ export const ShipverseIcons = {
   filter: SlidersHorizontal,
   clearFilters: FilterX,
   add: Plus,
-  edit: Pencil,
+  edit: SquarePen,
   archive: Archive,
-  suspend: Ban,
-  activate: Play,
-  refresh: RefreshCw,
+  suspend: CircleSlash2,
+  activate: CirclePlay,
+  refresh: RotateCw,
   approve: Check,
   checkAll: CheckCheck,
   reject: X,
   close: X,
   menu: Menu,
   signOut: LogOut,
-  language: Globe,
-  sun: Sun,
-  moon: Moon,
+  language: Globe2,
+  sun: SunMedium,
+  moon: MoonStar,
   showPassword: Eye,
   hidePassword: EyeOff,
   collapseLeft: PanelLeftClose,
@@ -142,19 +141,19 @@ export const ShipverseIcons = {
   arrowLeft: ArrowLeft,
   arrowRight: ArrowRight,
   mail: Mail,
-  phone: Phone,
+  phone: PhoneCall,
   mapPin: MapPin,
-  send: Send,
+  send: SendHorizontal,
   copy: Copy,
   download: Download,
   wifiOff: WifiOff,
 
   // Feedback & Status
-  success: CheckCircle2,
-  warning: AlertTriangle,
-  error: AlertCircle,
+  success: CircleCheck,
+  warning: TriangleAlert,
+  error: CircleAlert,
   info: Info,
-  clock: Clock,
+  clock: Clock3,
 } as const satisfies Record<string, LucideIcon>;
 
 export type ShipverseIconName = keyof typeof ShipverseIcons;
@@ -162,16 +161,19 @@ export type ShipverseIconName = keyof typeof ShipverseIcons;
 export interface AppIconProps extends Omit<LucideProps, 'ref'> {
   name: ShipverseIconName;
   variant?: keyof typeof ICON_SIZES;
+  /** Subtle translucent interior tint for active navigation items, KPI cards, and empty states. */
+  duotone?: boolean;
 }
 
 /**
- * Consistent stroke-based Lucide icon wrapper enforcing SHIPVERSE sizing & stroke discipline.
+ * Consistent modern Lucide icon wrapper enforcing SHIPVERSE sizing, stroke, and optional duotone depth.
  */
 export function AppIcon({
   name,
   variant = 'action',
   size,
   strokeWidth = ICON_STROKE,
+  duotone = false,
   className = '',
   'aria-hidden': ariaHidden = true,
   ...rest
@@ -181,6 +183,8 @@ export function AppIcon({
     <Component
       size={size ?? ICON_SIZES[variant]}
       strokeWidth={strokeWidth}
+      fill={duotone ? 'currentColor' : 'none'}
+      fillOpacity={duotone ? 0.14 : undefined}
       aria-hidden={ariaHidden}
       className={`shrink-0 ${className}`.trim()}
       {...rest}
@@ -189,10 +193,19 @@ export function AppIcon({
 }
 
 /**
- * Distinctive SHIPVERSE geometric brand mark — interlocking isometric dispatch vector.
- * Uses semantic theme-aware SVG colors (navy/blue/teal) with zero external image dependencies.
+ * Distinctive modern SHIPVERSE geometric brand mark — faceted isometric shipping cube
+ * with luminous teal-to-sky vector edges on a deep midnight navy squircle.
+ * Uses React useId() so multiple logos on one page never collide on gradient IDs.
  */
 export function BrandLogo({ size = 28, className = '' }: { size?: number; className?: string }) {
+  const rawId = useId();
+  const uid = rawId.replace(/:/g, '');
+  const bgId = `sv-bg-${uid}`;
+  const glowId = `sv-glow-${uid}`;
+  const topGradId = `sv-top-${uid}`;
+  const leftGradId = `sv-left-${uid}`;
+  const rightGradId = `sv-right-${uid}`;
+
   return (
     <svg
       width={size}
@@ -203,26 +216,74 @@ export function BrandLogo({ size = 28, className = '' }: { size?: number; classN
       className={`shrink-0 ${className}`.trim()}
       aria-hidden="true"
     >
-      <rect width="32" height="32" rx="8" fill="#0F172A" />
-      <path
-        d="M8 12.25L16 7.5L24 12.25L16 17L8 12.25Z"
-        stroke="#2DD4BF"
-        strokeWidth="2"
-        strokeLinejoin="round"
+      <defs>
+        <linearGradient id={bgId} x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#0F172A" />
+          <stop offset="100%" stopColor="#091529" />
+        </linearGradient>
+        <radialGradient id={glowId} cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(16 9) rotate(90) scale(20)">
+          <stop offset="0%" stopColor="#14B8A6" stopOpacity="0.34" />
+          <stop offset="60%" stopColor="#0284C7" stopOpacity="0.12" />
+          <stop offset="100%" stopColor="#0F172A" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id={topGradId} x1="7.5" y1="7" x2="24.5" y2="16.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#5EEAD4" />
+          <stop offset="100%" stopColor="#14B8A6" />
+        </linearGradient>
+        <linearGradient id={leftGradId} x1="7.5" y1="12" x2="16" y2="25" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#38BDF8" />
+          <stop offset="100%" stopColor="#0284C7" />
+        </linearGradient>
+        <linearGradient id={rightGradId} x1="16" y1="16.5" x2="24.5" y2="25" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#2DD4BF" stopOpacity="0.45" />
+          <stop offset="100%" stopColor="#0D7377" stopOpacity="0.8" />
+        </linearGradient>
+      </defs>
+      <rect width="32" height="32" rx="8.5" fill={`url(#${bgId})`} />
+      <rect width="32" height="32" rx="8.5" fill={`url(#${glowId})`} />
+      <rect
+        x="0.4"
+        y="0.4"
+        width="31.2"
+        height="31.2"
+        rx="8.1"
+        stroke="rgba(255,255,255,0.14)"
+        strokeWidth="0.65"
       />
+      {/* Isometric top facet */}
       <path
-        d="M8 16.75L16 21.5L24 16.75"
-        stroke="#38BDF8"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
+        d="M16 6.8L24.6 11.65L16 16.5L7.4 11.65L16 6.8Z"
+        fill={`url(#${topGradId})`}
       />
+      {/* Flush crisp tape / route seam ribbon clipped strictly to top facet */}
       <path
-        d="M11 21.75L16 24.75L21 21.75"
-        stroke="#94A3B8"
-        strokeWidth="1.8"
+        d="M11.15 9.53L12.65 8.69L21.25 13.54L19.75 14.38L11.15 9.53Z"
+        fill="#0F172A"
+        fillOpacity="0.22"
+      />
+      {/* Subtle diagonal specular edge across top facet */}
+      <path
+        d="M16 6.8L20.3 9.22L11.7 14.07L7.4 11.65L16 6.8Z"
+        fill="#FFFFFF"
+        fillOpacity="0.16"
+      />
+      {/* Left facet */}
+      <path
+        d="M7.4 12.65L15.45 17.15V25.2L7.4 20.65V12.65Z"
+        fill={`url(#${leftGradId})`}
+      />
+      {/* Right facet */}
+      <path
+        d="M24.6 12.65L16.55 17.15V25.2L24.6 20.65V12.65Z"
+        fill={`url(#${rightGradId})`}
+      />
+      {/* Crisp subtle specular ridge on front-right top edge */}
+      <path
+        d="M16.55 17.15L24.6 12.65"
+        stroke="#99F6E4"
+        strokeOpacity="0.55"
+        strokeWidth="0.55"
         strokeLinecap="round"
-        strokeLinejoin="round"
       />
     </svg>
   );

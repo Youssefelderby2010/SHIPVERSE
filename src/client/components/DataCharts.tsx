@@ -26,8 +26,8 @@ export function DistributionChart({
   if (total === 0) {
     return (
       <div className="py-8 text-center">
-        <div className="w-10 h-10 rounded-lg bg-[var(--sv-surface-subtle)] border border-[var(--sv-border)] flex items-center justify-center text-[var(--sv-text-subtle)] mx-auto">
-          <AppIcon name="analytics" variant="kpi" />
+        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[var(--sv-accent-soft)] to-[var(--sv-surface-subtle)] border border-[var(--sv-border)] shadow-[var(--sv-shadow-xs)] flex items-center justify-center text-[var(--sv-accent-text)] mx-auto">
+          <AppIcon name="analytics" size={22} duotone />
         </div>
         <p className="mt-3 text-xs text-[var(--sv-text-subtle)] max-w-xs mx-auto leading-relaxed">
           {emptyText}
@@ -106,11 +106,9 @@ export function QuotaMeters({ items }: { items: QuotaItem[] }) {
           <div key={item.key} className="space-y-2">
             <div className="flex items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2 text-[var(--sv-text-secondary)] font-medium">
-                <AppIcon
-                  name={item.icon}
-                  variant="inline"
-                  className="text-[var(--sv-text-subtle)]"
-                />
+                <span className="w-6 h-6 rounded-md bg-[var(--sv-surface-subtle)] border border-[var(--sv-border-subtle)] inline-flex items-center justify-center text-[var(--sv-accent-text)] shrink-0">
+                  <AppIcon name={item.icon} variant="inline" duotone />
+                </span>
                 <span>{item.label}</span>
               </div>
               <div className="tabular-nums text-[var(--sv-text)] font-semibold">
@@ -144,8 +142,8 @@ export function ActivityFeed({
   if (logs.length === 0) {
     return (
       <div className="py-8 text-center">
-        <div className="w-10 h-10 rounded-lg bg-[var(--sv-surface-subtle)] border border-[var(--sv-border)] flex items-center justify-center text-[var(--sv-text-subtle)] mx-auto">
-          <AppIcon name="clock" variant="kpi" />
+        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[var(--sv-accent-soft)] to-[var(--sv-surface-subtle)] border border-[var(--sv-border)] shadow-[var(--sv-shadow-xs)] flex items-center justify-center text-[var(--sv-accent-text)] mx-auto">
+          <AppIcon name="clock" size={22} duotone />
         </div>
         <p className="mt-3 text-xs text-[var(--sv-text-subtle)]">{t(locale, 'noActivityYet')}</p>
       </div>

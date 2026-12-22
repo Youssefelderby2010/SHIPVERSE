@@ -1,26 +1,27 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import type {
-  AuditLogDTO,
-  BranchDTO,
-  CollectionDTO,
-  ComplaintDTO,
-  CourierBalanceDTO,
-  CourierDTO,
-  CourierSettlementDTO,
-  CustomerDTO,
-  Locale,
-  MerchantDTO,
-  NotificationDTO,
-  PricingRuleDTO,
-  ReportsSummaryDTO,
-  RoleDTO,
-  SessionUserInfo,
-  ShipmentDTO,
-  ShipmentReturnDTO,
-  TenantOverview,
-  TenantRoleCode,
-  TenantUserDTO,
-  VehicleType,
+import {
+  SUPPORTED_REGIONS,
+  type AuditLogDTO,
+  type BranchDTO,
+  type CollectionDTO,
+  type ComplaintDTO,
+  type CourierBalanceDTO,
+  type CourierDTO,
+  type CourierSettlementDTO,
+  type CustomerDTO,
+  type Locale,
+  type MerchantDTO,
+  type NotificationDTO,
+  type PricingRuleDTO,
+  type ReportsSummaryDTO,
+  type RoleDTO,
+  type SessionUserInfo,
+  type ShipmentDTO,
+  type ShipmentReturnDTO,
+  type TenantOverview,
+  type TenantRoleCode,
+  type TenantUserDTO,
+  type VehicleType,
 } from '../../shared/types.ts';
 import { apiRequest, ApiError } from '../api.ts';
 import { roleLabel, t } from '../i18n.ts';
@@ -1030,11 +1031,9 @@ export function TenantConsole({
                   />
                 </FormField>
                 <FormField label={t(locale, 'currencyLabel')}>
-                  <input
-                    className={`${inputClass} font-mono uppercase`}
+                  <select
+                    className={inputClass}
                     disabled={!canEditProfile}
-                    maxLength={3}
-                    dir="ltr"
                     value={profileDraft.currencyCode}
                     onChange={(e) =>
                       setProfileDraft({
@@ -1042,16 +1041,53 @@ export function TenantConsole({
                         currencyCode: e.target.value.toUpperCase(),
                       })
                     }
-                  />
+                  >
+                    {profileDraft.currencyCode &&
+                    !SUPPORTED_REGIONS.some((r) => r.currencyCode === profileDraft.currencyCode) ? (
+                      <option value={profileDraft.currencyCode}>{profileDraft.currencyCode}</option>
+                    ) : null}
+                    <optgroup label={t(locale, 'regionEgypt')}>
+                      {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'egypt').map((r) => (
+                        <option key={r.currencyCode} value={r.currencyCode}>
+                          {locale === 'ar' ? r.nameAr : r.nameEn} — {r.currencyCode}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label={t(locale, 'regionGulf')}>
+                      {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'gulf').map((r) => (
+                        <option key={r.currencyCode} value={r.currencyCode}>
+                          {locale === 'ar' ? r.nameAr : r.nameEn} — {r.currencyCode}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
                 </FormField>
                 <FormField label={t(locale, 'timezoneLabel')}>
-                  <input
+                  <select
                     className={`${inputClass} font-mono`}
                     disabled={!canEditProfile}
-                    dir="ltr"
                     value={profileDraft.timezone}
                     onChange={(e) => setProfileDraft({ ...profileDraft, timezone: e.target.value })}
-                  />
+                  >
+                    {profileDraft.timezone &&
+                    !SUPPORTED_REGIONS.some((r) => r.timezone === profileDraft.timezone) ? (
+                      <option value={profileDraft.timezone}>{profileDraft.timezone}</option>
+                    ) : null}
+                    <optgroup label={t(locale, 'regionEgypt')}>
+                      {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'egypt').map((r) => (
+                        <option key={r.timezone} value={r.timezone}>
+                          {r.timezone} ({locale === 'ar' ? r.nameAr : r.nameEn})
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label={t(locale, 'regionGulf')}>
+                      {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'gulf').map((r) => (
+                        <option key={r.timezone} value={r.timezone}>
+                          {r.timezone} ({locale === 'ar' ? r.nameAr : r.nameEn})
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
                 </FormField>
               </div>
               {canEditProfile ? (
@@ -1655,7 +1691,7 @@ export function TenantConsole({
         ) : activeNav === 'shipments' ? (
           <ShipmentsView
             locale={locale}
-            currencyCode={overview?.tenant.currencyCode ?? user.currencyCode ?? 'SAR'}
+            currencyCode={overview?.tenant.currencyCode ?? user.currencyCode ?? 'EGP'}
             branches={branches}
             couriers={couriers}
             merchants={merchants}
@@ -1669,7 +1705,7 @@ export function TenantConsole({
         ) : activeNav === 'pricing' ? (
           <PricingView
             locale={locale}
-            currencyCode={overview?.tenant.currencyCode ?? user.currencyCode ?? 'SAR'}
+            currencyCode={overview?.tenant.currencyCode ?? user.currencyCode ?? 'EGP'}
             rules={pricingRules}
             canWrite={canWritePricing}
             onReload={loadData}
@@ -1691,7 +1727,7 @@ export function TenantConsole({
         ) : activeNav === 'finance' ? (
           <FinanceView
             locale={locale}
-            currencyCode={overview?.tenant.currencyCode ?? user.currencyCode ?? 'SAR'}
+            currencyCode={overview?.tenant.currencyCode ?? user.currencyCode ?? 'EGP'}
             collections={collections}
             balances={balances}
             settlements={settlements}

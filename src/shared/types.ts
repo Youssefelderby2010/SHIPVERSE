@@ -78,23 +78,160 @@ export const COMPLAINT_TRANSITIONS: Record<ComplaintStatus, readonly ComplaintSt
   closed: [],
 };
 
-/** Format integer minor units (halalas/cents) safely with zero float rounding drift. */
+export interface RegionPreset {
+  countryCode: string;
+  currencyCode: string;
+  timezone: string;
+  nameAr: string;
+  nameEn: string;
+  defaultCityAr: string;
+  defaultCityEn: string;
+  secondaryCityAr: string;
+  secondaryCityEn: string;
+  phonePlaceholder: string;
+  intlLocale: string;
+  regionGroup: 'egypt' | 'gulf';
+}
+
+export const SUPPORTED_REGIONS: readonly RegionPreset[] = [
+  {
+    countryCode: 'EG',
+    currencyCode: 'EGP',
+    timezone: 'Africa/Cairo',
+    nameAr: 'مصر',
+    nameEn: 'Egypt',
+    defaultCityAr: 'القاهرة',
+    defaultCityEn: 'Cairo',
+    secondaryCityAr: 'الإسكندرية',
+    secondaryCityEn: 'Alexandria',
+    phonePlaceholder: '01012345678',
+    intlLocale: 'ar-EG-u-nu-latn',
+    regionGroup: 'egypt',
+  },
+  {
+    countryCode: 'SA',
+    currencyCode: 'SAR',
+    timezone: 'Asia/Riyadh',
+    nameAr: 'السعودية',
+    nameEn: 'Saudi Arabia',
+    defaultCityAr: 'الرياض',
+    defaultCityEn: 'Riyadh',
+    secondaryCityAr: 'جدة',
+    secondaryCityEn: 'Jeddah',
+    phonePlaceholder: '0501234567',
+    intlLocale: 'ar-SA-u-nu-latn',
+    regionGroup: 'gulf',
+  },
+  {
+    countryCode: 'AE',
+    currencyCode: 'AED',
+    timezone: 'Asia/Dubai',
+    nameAr: 'الإمارات',
+    nameEn: 'United Arab Emirates',
+    defaultCityAr: 'دبي',
+    defaultCityEn: 'Dubai',
+    secondaryCityAr: 'أبوظبي',
+    secondaryCityEn: 'Abu Dhabi',
+    phonePlaceholder: '0501234567',
+    intlLocale: 'ar-AE-u-nu-latn',
+    regionGroup: 'gulf',
+  },
+  {
+    countryCode: 'KW',
+    currencyCode: 'KWD',
+    timezone: 'Asia/Kuwait',
+    nameAr: 'الكويت',
+    nameEn: 'Kuwait',
+    defaultCityAr: 'الكويت',
+    defaultCityEn: 'Kuwait City',
+    secondaryCityAr: 'حولي',
+    secondaryCityEn: 'Hawalli',
+    phonePlaceholder: '50123456',
+    intlLocale: 'ar-KW-u-nu-latn',
+    regionGroup: 'gulf',
+  },
+  {
+    countryCode: 'QA',
+    currencyCode: 'QAR',
+    timezone: 'Asia/Qatar',
+    nameAr: 'قطر',
+    nameEn: 'Qatar',
+    defaultCityAr: 'الدوحة',
+    defaultCityEn: 'Doha',
+    secondaryCityAr: 'الريان',
+    secondaryCityEn: 'Al Rayyan',
+    phonePlaceholder: '50123456',
+    intlLocale: 'ar-QA-u-nu-latn',
+    regionGroup: 'gulf',
+  },
+  {
+    countryCode: 'BH',
+    currencyCode: 'BHD',
+    timezone: 'Asia/Bahrain',
+    nameAr: 'البحرين',
+    nameEn: 'Bahrain',
+    defaultCityAr: 'المنامة',
+    defaultCityEn: 'Manama',
+    secondaryCityAr: 'المحرق',
+    secondaryCityEn: 'Muharraq',
+    phonePlaceholder: '36123456',
+    intlLocale: 'ar-BH-u-nu-latn',
+    regionGroup: 'gulf',
+  },
+  {
+    countryCode: 'OM',
+    currencyCode: 'OMR',
+    timezone: 'Asia/Muscat',
+    nameAr: 'عُمان',
+    nameEn: 'Oman',
+    defaultCityAr: 'مسقط',
+    defaultCityEn: 'Muscat',
+    secondaryCityAr: 'صلالة',
+    secondaryCityEn: 'Salalah',
+    phonePlaceholder: '91234567',
+    intlLocale: 'ar-OM-u-nu-latn',
+    regionGroup: 'gulf',
+  },
+] as const;
+
+export function getRegionByCountry(countryCode?: string | null): RegionPreset | null {
+  if (!countryCode) return null;
+  const code = countryCode.trim().toUpperCase();
+  return SUPPORTED_REGIONS.find((r) => r.countryCode === code) ?? null;
+}
+
+export function getRegionByCurrency(currencyCode?: string | null): RegionPreset | null {
+  if (!currencyCode) return null;
+  const code = currencyCode.trim().toUpperCase();
+  return SUPPORTED_REGIONS.find((r) => r.currencyCode === code) ?? null;
+}
+
+export function resolveTimezoneForCountry(countryCode?: string | null): string {
+  return getRegionByCountry(countryCode)?.timezone ?? 'Africa/Cairo';
+}
+
+/** Format integer minor units (piastres/halalas/cents) safely with zero float rounding drift. */
 export function formatMinorUnits(
   cents: number,
-  currencyCode = 'SAR',
+  currencyCode = 'EGP',
   locale: Locale = 'ar',
 ): string {
   const safe = Number.isFinite(cents) ? Math.trunc(cents) : 0;
   const amount = safe / 100;
+  const activeCurrency = (currencyCode || 'EGP').toUpperCase();
+  const intlLocale =
+    locale === 'ar'
+      ? (getRegionByCurrency(activeCurrency)?.intlLocale ?? 'ar-u-nu-latn')
+      : 'en-US';
   try {
-    return new Intl.NumberFormat(locale === 'ar' ? 'ar-SA' : 'en-US', {
+    return new Intl.NumberFormat(intlLocale, {
       style: 'currency',
-      currency: currencyCode || 'SAR',
+      currency: activeCurrency,
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }).format(amount);
   } catch {
-    return `${amount.toFixed(2)} ${currencyCode}`;
+    return `${amount.toFixed(2)} ${activeCurrency}`;
   }
 }
 

@@ -180,11 +180,12 @@ export function AppShell({
                       <AppIcon
                         name={item.icon}
                         variant="sidebar"
-                        className={
+                        duotone={isActive}
+                        className={`transition-colors ${
                           isActive
                             ? 'text-[var(--sv-nav-active-icon)]'
                             : 'text-[var(--sv-text-subtle)]'
-                        }
+                        }`}
                       />
                       {!isCollapsed ? <span className="truncate">{item.label}</span> : null}
                     </span>
@@ -380,11 +381,15 @@ export function AppShell({
                       aria-hidden="true"
                     />
                   ) : null}
-                  <span className="relative">
-                    <AppIcon name={item.icon} variant="header" />
+                  <span
+                    className={`relative inline-flex items-center justify-center px-3.5 py-1 rounded-full transition-colors duration-150 ${
+                      isActive ? 'bg-[var(--sv-accent-soft)]' : ''
+                    }`}
+                  >
+                    <AppIcon name={item.icon} variant="header" duotone={isActive} />
                     {hasBadge ? (
                       <span
-                        className="absolute -top-1 -end-1.5 w-2 h-2 rounded-full bg-[var(--sv-warning)] ring-2 ring-[var(--sv-surface)]"
+                        className="absolute top-0.5 end-2 w-2 h-2 rounded-full bg-[var(--sv-warning)] ring-2 ring-[var(--sv-surface)]"
                         aria-hidden="true"
                       />
                     ) : null}
@@ -413,11 +418,15 @@ export function AppShell({
                     aria-hidden="true"
                   />
                 ) : null}
-                <span className="relative">
+                <span
+                  className={`relative inline-flex items-center justify-center px-3.5 py-1 rounded-full transition-colors duration-150 ${
+                    isOverflowActive || mobileOpen ? 'bg-[var(--sv-accent-soft)]' : ''
+                  }`}
+                >
                   <AppIcon name="menu" variant="header" />
                   {hasOverflowBadge ? (
                     <span
-                      className="absolute -top-1 -end-1.5 w-2 h-2 rounded-full bg-[var(--sv-warning)] ring-2 ring-[var(--sv-surface)]"
+                      className="absolute top-0.5 end-2 w-2 h-2 rounded-full bg-[var(--sv-warning)] ring-2 ring-[var(--sv-surface)]"
                       aria-hidden="true"
                     />
                   ) : null}

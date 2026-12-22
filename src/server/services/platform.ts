@@ -4,16 +4,17 @@ import { generateId, hashPassword } from '../security/crypto.ts';
 import { buildAuditStatement, writeAuditLog } from './audit.ts';
 import { assertPermission, type PlatformAuthContext, type RequestMeta } from './auth.ts';
 import { buildNotificationStatement } from './notifications.ts';
-import type {
-  AuditLogDTO,
-  BillingCycle,
-  PlatformOverview,
-  RegistrationRequestDTO,
-  SubscriptionPlan,
-  SubscriptionStatus,
-  TenantStatus,
-  TenantSubscriptionDTO,
-  TenantSummaryDTO,
+import {
+  resolveTimezoneForCountry,
+  type AuditLogDTO,
+  type BillingCycle,
+  type PlatformOverview,
+  type RegistrationRequestDTO,
+  type SubscriptionPlan,
+  type SubscriptionStatus,
+  type TenantStatus,
+  type TenantSubscriptionDTO,
+  type TenantSummaryDTO,
 } from '../../shared/types.ts';
 
 function parseMetaJson(raw: string | null): Record<string, unknown> | null {
@@ -610,7 +611,7 @@ export async function reviewRegistrationRequest(
         sql: `INSERT INTO tenants (
           id, slug, name_ar, name_en, email, phone, country_code,
           currency_code, timezone, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Asia/Riyadh', 'active', ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
         params: [
           tenantId,
           reqRow.slug,
@@ -620,6 +621,7 @@ export async function reviewRegistrationRequest(
           reqRow.admin_phone,
           reqRow.country_code,
           reqRow.currency_code,
+          resolveTimezoneForCountry(reqRow.country_code),
           now,
           now,
         ],

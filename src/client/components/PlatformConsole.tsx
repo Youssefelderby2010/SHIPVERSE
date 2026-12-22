@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import type {
-  AuditLogDTO,
-  BillingCycle,
-  Locale,
-  PlatformOverview,
-  RegistrationRequestDTO,
-  SessionUserInfo,
-  SubscriptionPlan,
-  SubscriptionStatus,
-  TenantSubscriptionDTO,
-  TenantSummaryDTO,
+import {
+  SUPPORTED_REGIONS,
+  getRegionByCountry,
+  type AuditLogDTO,
+  type BillingCycle,
+  type Locale,
+  type PlatformOverview,
+  type RegistrationRequestDTO,
+  type SessionUserInfo,
+  type SubscriptionPlan,
+  type SubscriptionStatus,
+  type TenantSubscriptionDTO,
+  type TenantSummaryDTO,
 } from '../../shared/types.ts';
 import { apiRequest, ApiError } from '../api.ts';
 import { t } from '../i18n.ts';
@@ -77,9 +79,9 @@ export function PlatformConsole({
     slug: '',
     email: '',
     phone: '',
-    countryCode: 'SA',
-    currencyCode: 'SAR',
-    timezone: 'Asia/Riyadh',
+    countryCode: 'EG',
+    currencyCode: 'EGP',
+    timezone: 'Africa/Cairo',
     hqCity: '',
     adminName: '',
     adminEmail: '',
@@ -1401,6 +1403,9 @@ export function PlatformConsole({
                 className={`${inputClass} font-mono`}
                 required
                 dir="ltr"
+                placeholder={
+                  (getRegionByCountry(newCo.countryCode) ?? SUPPORTED_REGIONS[0]).phonePlaceholder
+                }
                 value={newCo.phone}
                 onChange={(e) => setNewCo({ ...newCo, phone: e.target.value })}
               />
@@ -1409,9 +1414,80 @@ export function PlatformConsole({
               <input
                 className={inputClass}
                 required
+                placeholder={
+                  locale === 'ar'
+                    ? (getRegionByCountry(newCo.countryCode) ?? SUPPORTED_REGIONS[0]).defaultCityAr
+                    : (getRegionByCountry(newCo.countryCode) ?? SUPPORTED_REGIONS[0]).defaultCityEn
+                }
                 value={newCo.hqCity}
                 onChange={(e) => setNewCo({ ...newCo, hqCity: e.target.value })}
               />
+            </FormField>
+            <FormField label={t(locale, 'countryLabel')}>
+              <select
+                className={inputClass}
+                value={newCo.countryCode}
+                onChange={(e) => {
+                  const nextCode = e.target.value;
+                  const preset = getRegionByCountry(nextCode);
+                  setNewCo({
+                    ...newCo,
+                    countryCode: nextCode,
+                    currencyCode: preset?.currencyCode ?? newCo.currencyCode,
+                    timezone: preset?.timezone ?? newCo.timezone,
+                  });
+                }}
+              >
+                <optgroup label={t(locale, 'regionEgypt')}>
+                  {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'egypt').map((r) => (
+                    <option key={r.countryCode} value={r.countryCode}>
+                      {locale === 'ar' ? r.nameAr : r.nameEn} ({r.countryCode})
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label={t(locale, 'regionGulf')}>
+                  {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'gulf').map((r) => (
+                    <option key={r.countryCode} value={r.countryCode}>
+                      {locale === 'ar' ? r.nameAr : r.nameEn} ({r.countryCode})
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </FormField>
+            <FormField label={t(locale, 'currencyLabel')}>
+              <select
+                className={inputClass}
+                value={newCo.currencyCode}
+                onChange={(e) => setNewCo({ ...newCo, currencyCode: e.target.value })}
+              >
+                <optgroup label={t(locale, 'regionEgypt')}>
+                  {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'egypt').map((r) => (
+                    <option key={r.currencyCode} value={r.currencyCode}>
+                      {locale === 'ar' ? r.nameAr : r.nameEn} — {r.currencyCode}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label={t(locale, 'regionGulf')}>
+                  {SUPPORTED_REGIONS.filter((r) => r.regionGroup === 'gulf').map((r) => (
+                    <option key={r.currencyCode} value={r.currencyCode}>
+                      {locale === 'ar' ? r.nameAr : r.nameEn} — {r.currencyCode}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+            </FormField>
+            <FormField label={t(locale, 'timezoneLabel')}>
+              <select
+                className={`${inputClass} font-mono`}
+                value={newCo.timezone}
+                onChange={(e) => setNewCo({ ...newCo, timezone: e.target.value })}
+              >
+                {SUPPORTED_REGIONS.map((r) => (
+                  <option key={r.timezone} value={r.timezone}>
+                    {r.timezone} ({locale === 'ar' ? r.nameAr : r.nameEn})
+                  </option>
+                ))}
+              </select>
             </FormField>
           </div>
           <div className="pt-4 border-t border-[var(--sv-border-subtle)] grid sm:grid-cols-2 gap-4">
